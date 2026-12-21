@@ -34,6 +34,8 @@ class TestChatPreferences:
             'configured_default_available': None,
             'default_temperature': None,
             'default_max_tokens': None,
+            'default_top_p': None,
+            'fallback_enabled': False,
             'effective_temperature': 0.7,
             'effective_max_tokens': 1024,
         }

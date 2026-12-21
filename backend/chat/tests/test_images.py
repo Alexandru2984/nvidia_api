@@ -42,7 +42,7 @@ class TestGenerateImage:
         assert r.status_code == 400
 
     def test_rejects_dims_outside_flux_whitelist(self, auth_client):
-        r = auth_client.post(self.URL, {'prompt': 'a cat', 'width': 512, 'height': 512}, format='json')
+        r = auth_client.post(self.URL, {'prompt': 'a cat', 'width': 500, 'height': 500}, format='json')
         assert r.status_code == 400
         assert 'allowed_dims' in r.json()
 

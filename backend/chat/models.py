@@ -1,17 +1,32 @@
 import secrets
 
+from urllib.parse import urlsplit
+
 from django.conf import settings
 from django.contrib.postgres.indexes import GinIndex
+from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.db.models.signals import pre_delete
 from django.dispatch import receiver
 
 from .generation import (
+    ALLOWED_REASONING_EFFORTS,
+    ALLOWED_REASONING_MODES,
     MAX_TOKENS_MAX,
     MAX_TOKENS_MIN,
     TEMPERATURE_MAX,
     TEMPERATURE_MIN,
+    TOP_P_MAX,
+    TOP_P_MIN,
+)
+from .providers import (
+    ALLOWED_IMAGE_CONTRACTS,
+    HARD_IMAGE_MAX_DIM,
+    HARD_IMAGE_MAX_PIXELS,
+    HARD_IMAGE_MAX_STEPS,
+    HARD_IMAGE_MIN_DIM,
+    is_valid_model_id,
 )
 
 
@@ -224,6 +239,12 @@ class ChatPreference(models.Model):
         blank=True,
         validators=[MinValueValidator(MAX_TOKENS_MIN), MaxValueValidator(MAX_TOKENS_MAX)],
     )
+    default_top_p = models.FloatField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(TOP_P_MIN), MaxValueValidator(TOP_P_MAX)],
+    )
+    fallback_enabled = models.BooleanField(default=False)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -243,6 +264,14 @@ class ChatPreference(models.Model):
                     & models.Q(default_max_tokens__lte=MAX_TOKENS_MAX)
                 ),
                 name='chat_pref_max_tokens_range',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(default_top_p__isnull=True)
+                | (
+                    models.Q(default_top_p__gte=TOP_P_MIN)
+                    & models.Q(default_top_p__lte=TOP_P_MAX)
+                ),
+                name='chat_pref_top_p_range',
             ),
         ]
 
@@ -292,6 +321,13 @@ class Conversation(models.Model):
         default=1024,
         validators=[MinValueValidator(MAX_TOKENS_MIN), MaxValueValidator(MAX_TOKENS_MAX)],
     )
+    top_p = models.FloatField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(TOP_P_MIN), MaxValueValidator(TOP_P_MAX)],
+    )
+    reasoning_effort = models.CharField(max_length=16, blank=True, default='')
+    reasoning_enabled = models.BooleanField(null=True, blank=True)
     is_pinned = models.BooleanField(default=False)
     archived_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -325,6 +361,15 @@ class Conversation(models.Model):
                 condition=~models.Q(model_id='nvidia/riva-translate-4b-instruct-v2')
                 | models.Q(max_tokens__lte=4096),
                 name='chat_convo_riva_token_limit',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(top_p__isnull=True)
+                | (models.Q(top_p__gte=TOP_P_MIN) & models.Q(top_p__lte=TOP_P_MAX)),
+                name='chat_convo_top_p_range',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(reasoning_effort__in=['', 'low', 'medium', 'high']),
+                name='chat_convo_reasoning_effort_valid',
             ),
         ]
 
@@ -554,14 +599,16 @@ class Message(models.Model):
     ]
     conversation = models.ForeignKey(Conversation, related_name='messages', on_delete=models.CASCADE)
     role = models.CharField(max_length=16, choices=ROLE_CHOICES)
+    model_id = models.CharField(max_length=160, blank=True, default='')
     content = models.TextField()
-    # Database-derived rather than application-maintained, so multi-byte UTF-8
-    # content cannot undercount quota usage and bulk writes cannot drift it.
+    reasoning_content = models.TextField(blank=True, default='')
+    response_meta = models.JSONField(default=dict, blank=True)
+    # Database-derived bytes for both stored text fields, so UTF-8 and bulk
+    # writes cannot undercount the message storage budget.
     content_bytes = models.GeneratedField(
-        expression=models.Func(
-            models.F('content'),
-            function='OCTET_LENGTH',
-            output_field=models.PositiveBigIntegerField(),
+        expression=(
+            models.Func(models.F('content'), function='OCTET_LENGTH', output_field=models.PositiveBigIntegerField())
+            + models.Func(models.F('reasoning_content'), function='OCTET_LENGTH', output_field=models.PositiveBigIntegerField())
         ),
         output_field=models.PositiveBigIntegerField(),
         db_persist=True,
@@ -721,3 +768,507 @@ def _attachment_pre_delete(sender, instance, using, **kwargs):
             instance.file.name,
             using=using,
         )
+
+
+APPROVED_PROVIDER_DOC_HOSTS = frozenset({
+    'build.nvidia.com',
+    'docs.api.nvidia.com',
+    'ngc.nvidia.com',
+})
+ALLOWED_AI_MODEL_IMAGE_MIMES = frozenset({'image/jpeg', 'image/png', 'image/webp'})
+ALLOWED_IMAGE_CONFIG_KEYS = frozenset({
+    'default_steps',
+    'max_steps',
+    'supports_seed',
+    'allowed_dims',
+    'aspect_ratios',
+    'dim_min',
+    'dim_max',
+    'dim_step',
+    'max_pixels',
+})
+
+
+class AIModel(models.Model):
+    """Dynamic PostgreSQL model registry separating admin lifecycle from probe health."""
+
+    PROVIDER_NVIDIA = 'nvidia'
+    PROVIDER_CHOICES = [
+        (PROVIDER_NVIDIA, 'NVIDIA NIM'),
+    ]
+
+    MODALITY_CHAT = 'chat'
+    MODALITY_IMAGE = 'image_generation'
+    MODALITY_CHOICES = [
+        (MODALITY_CHAT, 'Chat'),
+        (MODALITY_IMAGE, 'Image generation'),
+    ]
+
+    PURPOSE_ASSISTANT = 'assistant'
+    PURPOSE_CODING = 'coding'
+    PURPOSE_REASONING = 'reasoning'
+    PURPOSE_VISION = 'vision'
+    PURPOSE_TRANSLATION = 'translation'
+    PURPOSE_SAFETY = 'safety'
+    PURPOSE_IMAGE = 'image_generation'
+    PURPOSE_SPECIALIZED = 'specialized'
+    PURPOSE_CHOICES = [
+        (PURPOSE_ASSISTANT, 'General assistant'),
+        (PURPOSE_CODING, 'Coding'),
+        (PURPOSE_REASONING, 'Reasoning'),
+        (PURPOSE_VISION, 'Vision'),
+        (PURPOSE_TRANSLATION, 'Translation'),
+        (PURPOSE_SAFETY, 'Safety'),
+        (PURPOSE_IMAGE, 'Image generation'),
+        (PURPOSE_SPECIALIZED, 'Specialized'),
+    ]
+
+    LIFECYCLE_PENDING = 'pending_review'
+    LIFECYCLE_ACTIVE = 'active'
+    LIFECYCLE_DEPRECATED = 'deprecated'
+    LIFECYCLE_ARCHIVED = 'archived'
+    LIFECYCLE_REJECTED = 'rejected'
+    LIFECYCLE_CHOICES = [
+        (LIFECYCLE_PENDING, 'Pending review'),
+        (LIFECYCLE_ACTIVE, 'Active'),
+        (LIFECYCLE_DEPRECATED, 'Deprecated'),
+        (LIFECYCLE_ARCHIVED, 'Archived'),
+        (LIFECYCLE_REJECTED, 'Rejected'),
+    ]
+
+    APPROVAL_PENDING = 'pending'
+    APPROVAL_APPROVED = 'approved'
+    APPROVAL_REJECTED = 'rejected'
+    APPROVAL_CHOICES = [
+        (APPROVAL_PENDING, 'Pending'),
+        (APPROVAL_APPROVED, 'Approved'),
+        (APPROVAL_REJECTED, 'Rejected'),
+    ]
+
+    OP_AVAILABLE = 'available'
+    OP_UNCHECKED = 'unchecked'
+    OP_STALE = 'stale'
+    OP_OVERLOADED = 'overloaded'
+    OP_THROTTLED = 'throttled'
+    OP_TIMEOUT = 'timeout'
+    OP_PROVIDER_ERROR = 'provider_error'
+    OP_AUTH_ERROR = 'authorization_error'
+    OP_ENTITLEMENT_ERROR = 'entitlement_error'
+    OP_PROTOCOL_ERROR = 'protocol_error'
+    OP_NOT_FOUND = 'not_found'
+    OP_RETIRED = 'retired'
+    OP_NETWORK_ERROR = 'network_error'
+    OP_REJECTED = 'rejected'
+    OPERATIONAL_CHOICES = [
+        (OP_AVAILABLE, 'Available'),
+        (OP_UNCHECKED, 'Unchecked'),
+        (OP_STALE, 'Stale'),
+        (OP_OVERLOADED, 'Overloaded'),
+        (OP_THROTTLED, 'Throttled'),
+        (OP_TIMEOUT, 'Timeout'),
+        (OP_PROVIDER_ERROR, 'Provider error'),
+        (OP_AUTH_ERROR, 'Authorization error'),
+        (OP_ENTITLEMENT_ERROR, 'Entitlement error'),
+        (OP_PROTOCOL_ERROR, 'Protocol error'),
+        (OP_NOT_FOUND, 'Not found'),
+        (OP_RETIRED, 'Retired'),
+        (OP_NETWORK_ERROR, 'Network error'),
+        (OP_REJECTED, 'Rejected'),
+    ]
+
+    ENTITLEMENT_EVALUATION = 'evaluation_only'
+    ENTITLEMENT_PRODUCTION = 'production_verified'
+    ENTITLEMENT_RESTRICTED = 'restricted'
+    ENTITLEMENT_UNKNOWN = 'unknown'
+    ENTITLEMENT_CHOICES = [
+        (ENTITLEMENT_EVALUATION, 'Developer / evaluation only'),
+        (ENTITLEMENT_PRODUCTION, 'Production verified'),
+        (ENTITLEMENT_RESTRICTED, 'Restricted'),
+        (ENTITLEMENT_UNKNOWN, 'Unknown / unverified'),
+    ]
+
+    REASONING_MODE_CHOICES = [
+        ('none', 'None'),
+        ('effort', 'Reasoning effort (low/medium/high)'),
+        ('toggle', 'Thinking toggle (enable_thinking)'),
+    ]
+
+    model_id = models.CharField(max_length=160, unique=True)
+    provider = models.CharField(
+        max_length=32, choices=PROVIDER_CHOICES, default=PROVIDER_NVIDIA, db_index=True,
+    )
+    modality = models.CharField(
+        max_length=24, choices=MODALITY_CHOICES, default=MODALITY_CHAT, db_index=True,
+    )
+    display_name = models.CharField(max_length=160)
+    vendor = models.CharField(max_length=80, blank=True, default='')
+    family = models.CharField(max_length=80, blank=True, default='')
+    description = models.TextField(blank=True, default='')
+    purpose = models.CharField(
+        max_length=24, choices=PURPOSE_CHOICES, default=PURPOSE_ASSISTANT, db_index=True,
+    )
+
+    # Administrative lifecycle (explicitly separate from operational availability).
+    lifecycle_status = models.CharField(
+        max_length=24, choices=LIFECYCLE_CHOICES, default=LIFECYCLE_PENDING, db_index=True,
+    )
+    approval_state = models.CharField(
+        max_length=24, choices=APPROVAL_CHOICES, default=APPROVAL_PENDING, db_index=True,
+    )
+    is_visible = models.BooleanField(default=False)
+    is_recommended = models.BooleanField(default=False)
+    is_default = models.BooleanField(default=False)
+    sort_order = models.PositiveIntegerField(default=100)
+
+    # Security-bounded capabilities (unknown capabilities default restrictive).
+    capability_verified = models.BooleanField(default=False)
+    context_window = models.PositiveIntegerField(null=True, blank=True)
+    max_output_tokens = models.PositiveIntegerField(
+        default=1024,
+        validators=[MinValueValidator(MAX_TOKENS_MIN), MaxValueValidator(MAX_TOKENS_MAX)],
+    )
+    default_max_tokens = models.PositiveIntegerField(
+        default=1024,
+        validators=[MinValueValidator(MAX_TOKENS_MIN), MaxValueValidator(MAX_TOKENS_MAX)],
+    )
+    temperature_min = models.FloatField(
+        default=TEMPERATURE_MIN,
+        validators=[MinValueValidator(TEMPERATURE_MIN), MaxValueValidator(TEMPERATURE_MAX)],
+    )
+    temperature_max = models.FloatField(
+        default=TEMPERATURE_MAX,
+        validators=[MinValueValidator(TEMPERATURE_MIN), MaxValueValidator(TEMPERATURE_MAX)],
+    )
+    default_temperature = models.FloatField(
+        default=0.7,
+        validators=[MinValueValidator(TEMPERATURE_MIN), MaxValueValidator(TEMPERATURE_MAX)],
+    )
+    supports_top_p = models.BooleanField(default=False)
+    default_top_p = models.FloatField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(TOP_P_MIN), MaxValueValidator(TOP_P_MAX)],
+    )
+    supports_streaming = models.BooleanField(default=True)
+    supports_vision = models.BooleanField(default=False)
+    supports_reasoning = models.BooleanField(default=False)
+    reasoning_control_mode = models.CharField(
+        max_length=16, choices=REASONING_MODE_CHOICES, default='none',
+    )
+    supported_reasoning_efforts = models.JSONField(default=list, blank=True)
+    supported_image_mimes = models.JSONField(default=list, blank=True)
+    max_images = models.PositiveSmallIntegerField(
+        default=0,
+        validators=[MinValueValidator(0), MaxValueValidator(8)],
+    )
+    max_image_bytes = models.PositiveIntegerField(null=True, blank=True)
+    image_contract = models.CharField(max_length=32, blank=True, default='')
+    image_config = models.JSONField(default=dict, blank=True)
+
+    # Operational availability synced from the signed probe artifact.
+    operational_status = models.CharField(
+        max_length=32, choices=OPERATIONAL_CHOICES, default=OP_UNCHECKED, db_index=True,
+    )
+    last_http_status = models.PositiveSmallIntegerField(null=True, blank=True)
+    last_probe_latency_ms = models.PositiveIntegerField(null=True, blank=True)
+    consecutive_failures = models.PositiveSmallIntegerField(default=0)
+    last_probed_at = models.DateTimeField(null=True, blank=True)
+    last_successful_probe_at = models.DateTimeField(null=True, blank=True)
+
+    # Discovery, provenance, entitlement, and retirement metadata.
+    provider_docs_url = models.URLField(max_length=300, blank=True, default='')
+    entitlement_status = models.CharField(
+        max_length=32, choices=ENTITLEMENT_CHOICES, default=ENTITLEMENT_EVALUATION,
+    )
+    license_notes = models.CharField(max_length=300, blank=True, default='')
+    first_discovered_at = models.DateTimeField(null=True, blank=True)
+    last_discovered_at = models.DateTimeField(null=True, blank=True)
+    deprecated_at = models.DateTimeField(null=True, blank=True)
+    eol_at = models.DateTimeField(null=True, blank=True)
+    retirement_reason = models.CharField(max_length=240, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['modality', 'sort_order', 'display_name']
+        indexes = [
+            models.Index(
+                fields=['modality', 'lifecycle_status', 'is_visible', 'sort_order'],
+                name='chat_aimodel_active_idx',
+            ),
+            models.Index(
+                fields=['provider', 'operational_status'],
+                name='chat_aimodel_provider_op_idx',
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(temperature_min__gte=TEMPERATURE_MIN)
+                & models.Q(temperature_max__lte=TEMPERATURE_MAX)
+                & models.Q(temperature_min__lte=models.F('temperature_max'))
+                & models.Q(default_temperature__gte=models.F('temperature_min'))
+                & models.Q(default_temperature__lte=models.F('temperature_max')),
+                name='chat_aimodel_temp_bounds',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(max_output_tokens__gte=MAX_TOKENS_MIN)
+                & models.Q(max_output_tokens__lte=MAX_TOKENS_MAX)
+                & models.Q(default_max_tokens__gte=MAX_TOKENS_MIN)
+                & models.Q(default_max_tokens__lte=models.F('max_output_tokens')),
+                name='chat_aimodel_token_bounds',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(max_images__lte=8),
+                name='chat_aimodel_max_images_cap',
+            ),
+            models.CheckConstraint(
+                condition=~models.Q(is_visible=True)
+                | (
+                    models.Q(approval_state='approved')
+                    & models.Q(lifecycle_status__in=['active', 'deprecated'])
+                ),
+                name='chat_aimodel_visible_requires_approval',
+            ),
+        ]
+
+    def clean(self):
+        errors = {}
+        if not is_valid_model_id(self.model_id):
+            errors['model_id'] = 'Model ID must use provider/model characters only.'
+        if self.provider_docs_url:
+            parsed = urlsplit(self.provider_docs_url)
+            if (
+                parsed.scheme != 'https'
+                or parsed.hostname not in APPROVED_PROVIDER_DOC_HOSTS
+                or parsed.username is not None
+                or parsed.password is not None
+            ):
+                errors['provider_docs_url'] = (
+                    'Provider documentation URL must point to an approved HTTPS NVIDIA docs host.'
+                )
+        if self.is_visible and (
+            self.approval_state != self.APPROVAL_APPROVED
+            or self.lifecycle_status not in {self.LIFECYCLE_ACTIVE, self.LIFECYCLE_DEPRECATED}
+        ):
+            errors['is_visible'] = (
+                'Only approved models in Active or Deprecated lifecycle states may be visible.'
+            )
+        if self.lifecycle_status in {self.LIFECYCLE_ACTIVE, self.LIFECYCLE_DEPRECATED}:
+            if self.approval_state != self.APPROVAL_APPROVED:
+                errors['approval_state'] = (
+                    'Active or deprecated models must be explicitly approved.'
+                )
+        if self.max_images > settings.CHAT_MAX_ATTACHMENTS_PER_MESSAGE:
+            errors['max_images'] = (
+                f'max_images cannot exceed server limit ({settings.CHAT_MAX_ATTACHMENTS_PER_MESSAGE}).'
+            )
+        if self.max_image_bytes is not None:
+            if not 1 <= self.max_image_bytes <= settings.MAX_ATTACHMENT_SIZE:
+                errors['max_image_bytes'] = (
+                    f'max_image_bytes must be between 1 and {settings.MAX_ATTACHMENT_SIZE}.'
+                )
+        if self.supports_vision:
+            if not isinstance(self.supported_image_mimes, list):
+                errors['supported_image_mimes'] = 'supported_image_mimes must be a list.'
+            else:
+                invalid_mimes = [
+                    m for m in self.supported_image_mimes if m not in ALLOWED_AI_MODEL_IMAGE_MIMES
+                ]
+                if invalid_mimes:
+                    errors['supported_image_mimes'] = (
+                        f'Unsupported image MIME types: {", ".join(map(str, invalid_mimes))}.'
+                    )
+            if self.max_images < 1:
+                errors['max_images'] = 'Vision models must allow at least 1 image.'
+        else:
+            if self.max_images != 0:
+                errors['max_images'] = 'Non-vision models must have max_images=0.'
+            if self.supported_image_mimes:
+                errors['supported_image_mimes'] = 'Non-vision models cannot declare image MIME types.'
+
+        if self.reasoning_control_mode not in ALLOWED_REASONING_MODES:
+            errors['reasoning_control_mode'] = 'Unsupported reasoning control mode.'
+        if not isinstance(self.supported_reasoning_efforts, list) or any(
+            effort not in ALLOWED_REASONING_EFFORTS for effort in self.supported_reasoning_efforts
+        ):
+            errors['supported_reasoning_efforts'] = (
+                f'Efforts must be a subset of {", ".join(ALLOWED_REASONING_EFFORTS)}.'
+            )
+
+        if self.modality == self.MODALITY_IMAGE:
+            if self.image_contract and self.image_contract not in ALLOWED_IMAGE_CONTRACTS:
+                errors['image_contract'] = 'Unsupported image generation contract.'
+            if not isinstance(self.image_config, dict):
+                errors['image_config'] = 'image_config must be a JSON object.'
+            else:
+                extra_keys = set(self.image_config) - ALLOWED_IMAGE_CONFIG_KEYS
+                if extra_keys:
+                    errors['image_config'] = (
+                        f'Disallowed image_config keys: {", ".join(sorted(extra_keys))}.'
+                    )
+                else:
+                    max_steps = self.image_config.get('max_steps')
+                    if max_steps is not None and (
+                        not isinstance(max_steps, int)
+                        or isinstance(max_steps, bool)
+                        or not 1 <= max_steps <= HARD_IMAGE_MAX_STEPS
+                    ):
+                        errors['image_config'] = (
+                            f'max_steps must be an integer in 1..{HARD_IMAGE_MAX_STEPS}.'
+                        )
+                    dim_min = self.image_config.get('dim_min')
+                    dim_max = self.image_config.get('dim_max')
+                    if dim_min is not None and (
+                        not isinstance(dim_min, int) or dim_min < HARD_IMAGE_MIN_DIM
+                    ):
+                        errors['image_config'] = f'dim_min must be >= {HARD_IMAGE_MIN_DIM}.'
+                    if dim_max is not None and (
+                        not isinstance(dim_max, int) or dim_max > HARD_IMAGE_MAX_DIM
+                    ):
+                        errors['image_config'] = f'dim_max must be <= {HARD_IMAGE_MAX_DIM}.'
+                    max_pixels = self.image_config.get('max_pixels')
+                    if max_pixels is not None and (
+                        not isinstance(max_pixels, int)
+                        or not 1 <= max_pixels <= HARD_IMAGE_MAX_PIXELS
+                    ):
+                        errors['image_config'] = (
+                            f'max_pixels must be in 1..{HARD_IMAGE_MAX_PIXELS}.'
+                        )
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        from .model_registry import invalidate_registry_cache
+        invalidate_registry_cache()
+
+    def delete(self, *args, **kwargs):
+        result = super().delete(*args, **kwargs)
+        from .model_registry import invalidate_registry_cache
+        invalidate_registry_cache()
+        return result
+
+    def __str__(self):
+        return f'{self.display_name} ({self.model_id}) [{self.lifecycle_status}/{self.operational_status}]'
+
+
+class ModelAvailabilityEvent(models.Model):
+    """Bounded history of meaningful model availability and lifecycle transitions."""
+
+    EVENT_DISCOVERED = 'discovered'
+    EVENT_STATUS_CHANGE = 'status_change'
+    EVENT_EOL_NOTICE = 'eol_notice'
+    EVENT_RECOVERY = 'recovery'
+    EVENT_CONTRACT_CHANGE = 'contract_change'
+    EVENT_LIFECYCLE_CHANGE = 'lifecycle_change'
+    EVENT_CHOICES = [
+        (EVENT_DISCOVERED, 'Discovered'),
+        (EVENT_STATUS_CHANGE, 'Status change'),
+        (EVENT_EOL_NOTICE, 'EOL notice'),
+        (EVENT_RECOVERY, 'Recovery'),
+        (EVENT_CONTRACT_CHANGE, 'Contract change'),
+        (EVENT_LIFECYCLE_CHANGE, 'Lifecycle change'),
+    ]
+
+    model = models.ForeignKey(
+        AIModel,
+        related_name='availability_events',
+        on_delete=models.CASCADE,
+    )
+    occurred_at = models.DateTimeField(db_index=True)
+    event_type = models.CharField(max_length=32, choices=EVENT_CHOICES, db_index=True)
+    previous_status = models.CharField(max_length=32, blank=True, default='')
+    new_status = models.CharField(max_length=32, db_index=True)
+    http_status = models.PositiveSmallIntegerField(null=True, blank=True)
+    latency_ms = models.PositiveIntegerField(null=True, blank=True)
+    consecutive_failures = models.PositiveSmallIntegerField(default=0)
+    summary = models.CharField(max_length=240, blank=True, default='')
+
+    class Meta:
+        ordering = ['-occurred_at', '-id']
+        indexes = [
+            models.Index(
+                fields=['model', '-occurred_at'],
+                name='chat_model_event_recent_idx',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.model.model_id}: {self.event_type} ({self.previous_status}->{self.new_status})'
+
+
+class ModelDailyMetric(models.Model):
+    """Privacy-safe daily aggregate of model request outcomes, latency, and tokens."""
+
+    day = models.DateField(db_index=True)
+    model_id = models.CharField(max_length=160, db_index=True)
+    modality = models.CharField(max_length=24, default=AIModel.MODALITY_CHAT)
+    request_count = models.PositiveIntegerField(default=0)
+    success_count = models.PositiveIntegerField(default=0)
+    failure_count = models.PositiveIntegerField(default=0)
+    provider_error_count = models.PositiveIntegerField(default=0)
+    timeout_count = models.PositiveIntegerField(default=0)
+    overload_count = models.PositiveIntegerField(default=0)
+    total_duration_ms = models.PositiveBigIntegerField(default=0)
+    total_ttft_ms = models.PositiveBigIntegerField(default=0)
+    ttft_samples = models.PositiveIntegerField(default=0)
+    input_tokens = models.PositiveBigIntegerField(default=0)
+    output_tokens = models.PositiveBigIntegerField(default=0)
+    cached_tokens = models.PositiveBigIntegerField(default=0)
+    reasoning_tokens = models.PositiveBigIntegerField(default=0)
+    usage_reported_count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['-day', 'model_id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['day', 'model_id', 'modality'],
+                name='chat_model_daily_metric_unique',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.day} {self.model_id} ({self.success_count}/{self.request_count})'
+
+
+class ModelComparisonFeedback(models.Model):
+    """Privacy-minimized optional preference record for model comparison mode."""
+
+    WINNER_A = 'a'
+    WINNER_B = 'b'
+    WINNER_TIE = 'tie'
+    WINNER_NEITHER = 'neither'
+    WINNER_CHOICES = [
+        (WINNER_A, 'Model A'),
+        (WINNER_B, 'Model B'),
+        (WINNER_TIE, 'Tie'),
+        (WINNER_NEITHER, 'Neither'),
+    ]
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name='comparison_feedback',
+        on_delete=models.CASCADE,
+    )
+    model_a = models.CharField(max_length=160)
+    model_b = models.CharField(max_length=160)
+    winner = models.CharField(max_length=12, choices=WINNER_CHOICES)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(winner__in=['a', 'b', 'tie', 'neither']),
+                name='chat_compare_feedback_winner_valid',
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=['user', '-created_at'],
+                name='chat_compare_feedback_user_idx',
+            ),
+        ]
+
+    def __str__(self):
+        return f'CompareFeedback({self.model_a} vs {self.model_b}: {self.winner})'

@@ -1,12 +1,15 @@
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import json
 import logging
 import math
 import os
+import queue
 import re
 import secrets
+import threading
 import time
 import uuid
 from datetime import timedelta
@@ -58,7 +61,21 @@ from .file_deletions import discard_uncommitted_file
 from .attachment_limits import attachment_quota_response, upload_attempt_quota_response
 from .auth_mail import AuthMailLimited, AuthMailUnavailable, reserve_auth_mail
 from .malware import INFECTED, MalwareScanError, ping_scanner, scan_attachment
-from .model_status import get_status, unavailable_model_ids
+from .model_registry import (
+    active_chat_model_ids,
+    build_model_analytics_summary,
+    conversation_model_status,
+    default_image_model_id,
+    get_chat_catalog,
+    get_chat_model_spec,
+    get_image_catalog,
+    get_image_model_spec,
+    get_model_generation_limits,
+    preferred_chat_model_id,
+    record_model_request_metric,
+    suggest_compatible_replacements,
+)
+from .model_status import get_status, unavailable_image_model_ids, unavailable_model_ids
 from .nvidia_client import (
     ProviderJSONError,
     ProviderStreamError,
@@ -68,6 +85,7 @@ from .nvidia_client import (
     strict_provider_json_loads,
 )
 from .models import (
+    AIModel,
     AccountDeletionRequest,
     Attachment,
     AttachmentUploadAttempt,
@@ -81,6 +99,7 @@ from .models import (
     EmailVerification,
     GenerationRequest,
     Message,
+    ModelComparisonFeedback,
     PasswordReset,
     ProviderDisclosureAcceptance,
     RegistrationInvite,
@@ -97,6 +116,12 @@ from .models_catalog import (
     attachment_capability_issue,
     model_capabilities,
     model_generation_limits,
+)
+from .providers import (
+    get_provider,
+    normalize_http_outcome,
+    normalize_usage,
+    parse_stream_delta,
 )
 from .passwords import (
     upgrade_password_hash,
@@ -919,18 +944,14 @@ def auth_delete_account(request):
 def list_models(request):
     runtime_status = get_status()
     down = unavailable_model_ids(runtime_status)
-    probe_results = runtime_status.get('results', {})
-    models = []
-    for catalog_model in NVIDIA_MODELS:
-        if catalog_model['id'] in down:
-            continue
-        model = dict(catalog_model)
-        result = probe_results.get(model['id'])
-        model['performance'] = _public_model_performance(result)
-        models.append(model)
+    models, catalog, archived = get_chat_catalog(runtime_status=runtime_status, down_ids=down)
     default = _effective_default_model_id(request.user, models)
+    catalog_count = len(catalog)
+    unavailable_count = max(0, catalog_count - len(models))
     return Response({
         'models': models,
+        'catalog': catalog,
+        'archived_models': archived,
         'default': default,
         'availability_checked_at': runtime_status.get('checked_at'),
         'availability': {
@@ -938,9 +959,17 @@ def list_models(request):
             'checked_at': runtime_status.get('checked_at'),
             'inconclusive_models': runtime_status.get('inconclusive_models', 0),
             'unverified_models': runtime_status.get('unverified_models', 0),
-            'catalog_models': len(NVIDIA_MODELS),
+            'catalog_models': catalog_count,
             'available_models': len(models),
-            'unavailable_models': len(down),
+            'unavailable_models': unavailable_count,
+        },
+        'availability_meta': {
+            'observation_frequency': 'twice_weekly',
+            'stale': runtime_status.get('state') == 'stale',
+            'schedule_note': (
+                'Scheduled synthetic probes run twice weekly (Mon/Thu) and '
+                'do not represent continuous real-time uptime.'
+            ),
         },
         'attachment_limits': {
             'max_files_per_message': settings.CHAT_MAX_ATTACHMENTS_PER_MESSAGE,
@@ -972,11 +1001,7 @@ def _public_model_performance(result):
 
 
 def _preferred_model_id(models):
-    ids = {model['id'] for model in models}
-    if DEFAULT_MODEL_ID in ids and MODEL_BY_ID[DEFAULT_MODEL_ID]['recommended']:
-        return DEFAULT_MODEL_ID
-    recommended = next((model['id'] for model in models if model['recommended']), None)
-    return recommended or (models[0]['id'] if models else None)
+    return preferred_chat_model_id(models)
 
 
 def _effective_default_model_id(user, available_models):
@@ -990,15 +1015,16 @@ def _effective_default_model_id(user, available_models):
 
 
 def _available_default_model(user):
-    down = unavailable_model_ids()
-    available = [model for model in NVIDIA_MODELS if model['id'] not in down]
+    runtime_status = get_status()
+    down = unavailable_model_ids(runtime_status)
+    available, _, _ = get_chat_catalog(runtime_status=runtime_status, down_ids=down)
     return _effective_default_model_id(user, available)
 
 
 def _effective_generation_defaults(preference, model_id):
     if model_id is None:
         return None, None
-    generation = model_generation_limits(model_id)
+    generation = get_model_generation_limits(model_id)
     temperature_limits = generation['temperature']
     token_limits = generation['max_tokens']
     configured_temperature = (
@@ -1020,11 +1046,22 @@ def _effective_generation_defaults(preference, model_id):
     return temperature, max_tokens
 
 
-def _unavailable_model_response():
-    return Response(
-        {'error': 'This model is currently unavailable. Choose another model.'},
-        status=status.HTTP_409_CONFLICT,
-    )
+def _unavailable_model_response(model_id=None, *, has_images=False):
+    payload = {'error': 'This model is currently unavailable. Choose another model.'}
+    if model_id:
+        info = conversation_model_status(
+            model_id,
+            down_ids=unavailable_model_ids(),
+            has_images=has_images,
+        )
+        payload['code'] = 'model_unavailable'
+        payload['operational_status'] = info['operational_status']
+        payload['lifecycle_status'] = info['lifecycle_status']
+        if info['reason']:
+            payload['reason'] = info['reason']
+        if info['suggested_models']:
+            payload['suggested_models'] = info['suggested_models']
+    return Response(payload, status=status.HTTP_409_CONFLICT)
 
 
 @api_view(['GET'])
@@ -1159,10 +1196,10 @@ def conversations(request):
     model_id = requested_model or _available_default_model(request.user)
     if model_id is None:
         return Response({'error': 'No chat models are currently available.'}, status=503)
-    if model_id not in MODEL_IDS:
+    if model_id not in active_chat_model_ids():
         return Response({'error': f'Unknown model_id: {model_id}'}, status=status.HTTP_400_BAD_REQUEST)
     if requested_model and model_id in unavailable_model_ids():
-        return _unavailable_model_response()
+        return _unavailable_model_response(model_id)
     User = get_user_model()
     with transaction.atomic():
         User.objects.select_for_update().only('pk').get(pk=request.user.pk)
@@ -1202,7 +1239,7 @@ LEGACY_ATTACHMENT_LIMIT = 100
 
 def _clamp_conversation_generation(convo, model_id=None):
     """Return fields changed to keep persisted settings inside a model contract."""
-    generation = model_generation_limits(model_id or convo.model_id)
+    generation = get_model_generation_limits(model_id or convo.model_id)
     temperature = generation['temperature']
     max_tokens = generation['max_tokens']
     bounded_temperature = min(
@@ -1218,6 +1255,28 @@ def _clamp_conversation_generation(convo, model_id=None):
     if convo.max_tokens != bounded_max_tokens:
         convo.max_tokens = bounded_max_tokens
         changed.append('max_tokens')
+    if 'top_p' not in generation:
+        if convo.top_p is not None:
+            convo.top_p = None
+            changed.append('top_p')
+    elif convo.top_p is not None:
+        tp_limits = generation['top_p']
+        bounded_top_p = min(max(convo.top_p, tp_limits['min']), tp_limits['max'])
+        if convo.top_p != bounded_top_p:
+            convo.top_p = bounded_top_p
+            changed.append('top_p')
+    reasoning_spec = generation.get('reasoning')
+    if not isinstance(reasoning_spec, dict) or reasoning_spec.get('mode') != 'effort':
+        if convo.reasoning_effort:
+            convo.reasoning_effort = ''
+            changed.append('reasoning_effort')
+    elif convo.reasoning_effort and convo.reasoning_effort not in set(reasoning_spec.get('efforts') or ()):
+        convo.reasoning_effort = ''
+        changed.append('reasoning_effort')
+    if not isinstance(reasoning_spec, dict) or reasoning_spec.get('mode') != 'toggle':
+        if convo.reasoning_enabled is not None:
+            convo.reasoning_enabled = None
+            changed.append('reasoning_enabled')
     return changed
 
 
@@ -1288,8 +1347,18 @@ def _conversation_data(convo, *, message_limit=LEGACY_MESSAGE_LIMIT):
         .prefetch_related('attachments')[:message_limit]
     )
     recent.reverse()
+    has_images = any(
+        att.kind in (Attachment.KIND_IMAGE, Attachment.KIND_GENERATED)
+        for msg in recent
+        for att in msg.attachments.all()
+    )
     data = dict(ConversationMetadataSerializer(convo).data)
     data['messages'] = MessageSerializer(recent, many=True).data
+    data['model_status'] = conversation_model_status(
+        convo.model_id,
+        down_ids=unavailable_model_ids(),
+        has_images=has_images,
+    )
     return data
 
 
@@ -1317,6 +1386,15 @@ def conversation_detail(request, pk):
             data = dict(ConversationMetadataSerializer(convo).data)
             data['messages'] = page.pop('results')
             data['message_page'] = page
+            has_images = Attachment.objects.filter(
+                message__conversation_id=convo.pk,
+                kind__in=[Attachment.KIND_IMAGE, Attachment.KIND_GENERATED],
+            ).exists()
+            data['model_status'] = conversation_model_status(
+                convo.model_id,
+                down_ids=unavailable_model_ids(),
+                has_images=has_images,
+            )
             return Response(data)
         return Response(_conversation_data(convo))
     if request.method == 'DELETE':
@@ -1350,12 +1428,12 @@ def conversation_detail(request, pk):
     if title is not None:
         convo.title = title.strip()[:200] or convo.title
     if model_id is not None:
-        if model_id not in MODEL_IDS:
+        if model_id not in active_chat_model_ids():
             return Response({'error': f'Unknown model_id: {model_id}'}, status=status.HTTP_400_BAD_REQUEST)
         if model_id in unavailable_model_ids():
-            return _unavailable_model_response()
+            return _unavailable_model_response(model_id)
         convo.model_id = model_id
-    generation = model_generation_limits(convo.model_id)
+    generation = get_model_generation_limits(convo.model_id)
     if 'system_prompt' in request.data:
         sp = (request.data.get('system_prompt') or '').strip()
         if len(sp) > MAX_SYSTEM_PROMPT_CHARS:
@@ -1397,6 +1475,50 @@ def conversation_detail(request, pk):
                 ),
             }, status=400)
         convo.max_tokens = mt
+    if 'top_p' in request.data:
+        raw_top_p = request.data.get('top_p')
+        if raw_top_p is None:
+            convo.top_p = None
+        else:
+            if 'top_p' not in generation:
+                return Response({'error': 'top_p is not supported by this model.'}, status=400)
+            try:
+                if isinstance(raw_top_p, bool):
+                    raise ValueError
+                tp = float(raw_top_p)
+            except (TypeError, ValueError):
+                return Response({'error': 'top_p must be a number'}, status=400)
+            tp_limits = generation['top_p']
+            if not math.isfinite(tp) or not (tp_limits['min'] <= tp <= tp_limits['max']):
+                return Response({
+                    'error': f"top_p must be between {tp_limits['min']:g} and {tp_limits['max']:g}",
+                }, status=400)
+            convo.top_p = tp
+    if 'reasoning_effort' in request.data:
+        raw_effort = request.data.get('reasoning_effort')
+        if raw_effort in (None, ''):
+            convo.reasoning_effort = ''
+        else:
+            reasoning_spec = generation.get('reasoning')
+            allowed_efforts = (
+                set(reasoning_spec.get('efforts') or ())
+                if isinstance(reasoning_spec, dict) and reasoning_spec.get('mode') == 'effort'
+                else set()
+            )
+            if not isinstance(raw_effort, str) or raw_effort not in allowed_efforts:
+                return Response({'error': 'reasoning_effort is not supported or invalid for this model.'}, status=400)
+            convo.reasoning_effort = raw_effort
+    if 'reasoning_enabled' in request.data:
+        raw_enabled = request.data.get('reasoning_enabled')
+        if raw_enabled is None:
+            convo.reasoning_enabled = None
+        else:
+            reasoning_spec = generation.get('reasoning')
+            if not (isinstance(reasoning_spec, dict) and reasoning_spec.get('mode') == 'toggle'):
+                return Response({'error': 'reasoning_enabled is not supported by this model.'}, status=400)
+            if not isinstance(raw_enabled, bool):
+                return Response({'error': 'reasoning_enabled must be a boolean or null.'}, status=400)
+            convo.reasoning_enabled = raw_enabled
     _clamp_conversation_generation(convo)
     if has_archive:
         convo.archived_at = timezone.now() if requested_archive else None
@@ -1417,6 +1539,9 @@ def conversation_detail(request, pk):
             'system_prompt',
             'temperature',
             'max_tokens',
+            'top_p',
+            'reasoning_effort',
+            'reasoning_enabled',
             'is_pinned',
             'archived_at',
         ):
@@ -1535,10 +1660,9 @@ def _chat_preference_payload(user, available_models=None):
     preference = ChatPreference.objects.filter(user_id=user.pk).first()
     configured = preference.default_model_id if preference is not None else None
     if available_models is None:
-        down = unavailable_model_ids()
-        available_models = [
-            model for model in NVIDIA_MODELS if model['id'] not in down
-        ]
+        runtime_status = get_status()
+        down = unavailable_model_ids(runtime_status)
+        available_models, _, _ = get_chat_catalog(runtime_status=runtime_status, down_ids=down)
     available_ids = {model['id'] for model in available_models}
     service_default = _preferred_model_id(available_models)
     effective_model = configured if configured in available_ids else service_default
@@ -1558,6 +1682,10 @@ def _chat_preference_payload(user, available_models=None):
         'default_max_tokens': (
             preference.default_max_tokens if preference is not None else None
         ),
+        'default_top_p': (
+            preference.default_top_p if preference is not None else None
+        ),
+        'fallback_enabled': bool(preference.fallback_enabled) if preference is not None else False,
         'effective_temperature': effective_temperature,
         'effective_max_tokens': effective_max_tokens,
     }
@@ -1573,20 +1701,26 @@ def account_preferences(request):
         return Response(_chat_preference_payload(request.user))
 
     allowed_fields = {
-        'default_model_id', 'default_temperature', 'default_max_tokens',
+        'default_model_id',
+        'default_temperature',
+        'default_max_tokens',
+        'default_top_p',
+        'fallback_enabled',
     }
     requested_fields = set(request.data.keys()) if isinstance(request.data, dict) else set()
     if not requested_fields or not requested_fields <= allowed_fields:
         return Response({
             'error': (
-                'Only default_model_id, default_temperature, and '
-                'default_max_tokens may be changed.'
+                'Only default_model_id, default_temperature, default_max_tokens, '
+                'default_top_p, and fallback_enabled may be changed.'
             ),
             'code': 'invalid_preferences_payload',
         }, status=status.HTTP_400_BAD_REQUEST)
 
-    down = unavailable_model_ids()
-    available_models = [model for model in NVIDIA_MODELS if model['id'] not in down]
+    runtime_status = get_status()
+    down = unavailable_model_ids(runtime_status)
+    available_models, _, _ = get_chat_catalog(runtime_status=runtime_status, down_ids=down)
+    active_ids = active_chat_model_ids()
 
     with transaction.atomic():
         get_user_model().objects.select_for_update().only('pk').get(pk=request.user.pk)
@@ -1595,12 +1729,14 @@ def account_preferences(request):
             'default_model_id': preference.default_model_id if preference else None,
             'default_temperature': preference.default_temperature if preference else None,
             'default_max_tokens': preference.default_max_tokens if preference else None,
+            'default_top_p': preference.default_top_p if preference else None,
+            'fallback_enabled': bool(preference.fallback_enabled) if preference else False,
         }
         if 'default_model_id' in requested_fields:
             model_id = request.data.get('default_model_id')
             if model_id is None or model_id == '':
                 model_id = None
-            elif not isinstance(model_id, str) or model_id not in MODEL_IDS:
+            elif not isinstance(model_id, str) or model_id not in active_ids:
                 return Response({
                     'error': 'default_model_id must identify a known chat model or be null.',
                     'code': 'invalid_default_model',
@@ -1622,7 +1758,7 @@ def account_preferences(request):
                 'error': 'No chat models are currently available.',
                 'code': 'no_available_models',
             }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
-        generation = model_generation_limits(effective_model)
+        generation = get_model_generation_limits(effective_model)
 
         if 'default_temperature' in requested_fields:
             raw_temperature = request.data.get('default_temperature')
@@ -1670,7 +1806,38 @@ def account_preferences(request):
                     }, status=status.HTTP_400_BAD_REQUEST)
                 values['default_max_tokens'] = max_tokens
 
-        if all(value is None for value in values.values()):
+        if 'default_top_p' in requested_fields:
+            raw_top_p = request.data.get('default_top_p')
+            if raw_top_p is None:
+                values['default_top_p'] = None
+            else:
+                if isinstance(raw_top_p, bool) or not isinstance(raw_top_p, (int, float)):
+                    top_p = math.nan
+                else:
+                    top_p = float(raw_top_p)
+                if not math.isfinite(top_p) or not (0.05 <= top_p <= 1.0):
+                    return Response({
+                        'error': 'default_top_p must be between 0.05 and 1.0',
+                        'code': 'invalid_default_top_p',
+                    }, status=status.HTTP_400_BAD_REQUEST)
+                values['default_top_p'] = top_p
+
+        if 'fallback_enabled' in requested_fields:
+            raw_fallback = request.data.get('fallback_enabled')
+            if not isinstance(raw_fallback, bool):
+                return Response({
+                    'error': 'fallback_enabled must be a boolean.',
+                    'code': 'invalid_fallback_preference',
+                }, status=status.HTTP_400_BAD_REQUEST)
+            values['fallback_enabled'] = raw_fallback
+
+        if (
+            values['default_model_id'] is None
+            and values['default_temperature'] is None
+            and values['default_max_tokens'] is None
+            and values['default_top_p'] is None
+            and values['fallback_enabled'] is False
+        ):
             ChatPreference.objects.filter(user_id=request.user.pk).delete()
         else:
             ChatPreference.objects.update_or_create(user=request.user, defaults=values)
@@ -1987,14 +2154,14 @@ def upload_attachment(request):
 
     model_id = (request.data.get('model_id') or '').strip()
     if model_id:
-        if model_id not in MODEL_IDS:
+        if model_id not in active_chat_model_ids():
             return _attachment_capability_response(
                 request,
                 model_id[:120],
                 ('unknown_model', 'The selected model is not in the catalog.'),
             )
         if model_id in unavailable_model_ids():
-            return _unavailable_model_response()
+            return _unavailable_model_response(model_id)
         issue = attachment_capability_issue(model_id, kind, mime, f.size)
         if issue:
             return _attachment_capability_response(request, model_id, issue)
@@ -2202,12 +2369,43 @@ def download_attachment(request, pk):
     return response
 
 
-def _stream_nvidia(model_id, messages, max_tokens=1024, temperature=0.7):
-    """Yield (kind, value) tuples: ('chunk', str), ('usage', dict), ('error', str)."""
+_stream_error_local = threading.local()
+
+
+def _take_stream_error_category(default='provider_error'):
+    category = getattr(_stream_error_local, 'category', '')
+    _stream_error_local.category = ''
+    return category or default
+
+
+def _stream_nvidia(
+    model_id,
+    messages,
+    max_tokens=1024,
+    temperature=0.7,
+    *,
+    top_p=None,
+    reasoning_effort=None,
+    reasoning_enabled=None,
+):
+    """Yield (kind, value) tuples: ('chunk', str), ('reasoning', str), ('usage', dict), ('error', str)."""
+    _stream_error_local.category = ''
     deadline = time.monotonic() + 480
-    payload = chat_completion_payload(
-        model_id, messages, max_tokens=max_tokens, temperature=temperature,
-    )
+    spec = get_chat_model_spec(model_id, include_archived=True)
+    if spec is not None:
+        payload = get_provider(spec.get('provider', 'nvidia')).build_chat_payload(
+            spec,
+            messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            reasoning_effort=reasoning_effort,
+            reasoning_enabled=reasoning_enabled,
+        )
+    else:
+        payload = chat_completion_payload(
+            model_id, messages, max_tokens=max_tokens, temperature=temperature,
+        )
     headers = chat_completion_headers(settings.NVIDIA_API_KEY)
     try:
         with requests.post(
@@ -2220,6 +2418,8 @@ def _stream_nvidia(model_id, messages, max_tokens=1024, temperature=0.7):
         ) as resp:
             if resp.status_code >= 400:
                 log.warning('NVIDIA chat API returned HTTP %s', resp.status_code)
+                outcome, _ = normalize_http_outcome(resp.status_code, headers=resp.headers)
+                _stream_error_local.category = outcome
                 # A rejected request did not start generation, so release the
                 # token reservation instead of treating it as unmetered spend.
                 yield ('usage', {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0})
@@ -2229,6 +2429,7 @@ def _stream_nvidia(model_id, messages, max_tokens=1024, temperature=0.7):
                 security_log.warning(
                     'event=provider_protocol_rejected kind=chat reason=redirect',
                 )
+                _stream_error_local.category = 'protocol_error'
                 yield ('error', 'NVIDIA API returned an invalid stream. Try again later.')
                 return
             content_type = resp.headers.get('Content-Type', '').split(';', 1)[0].strip().lower()
@@ -2237,6 +2438,7 @@ def _stream_nvidia(model_id, messages, max_tokens=1024, temperature=0.7):
                 security_log.warning(
                     'event=provider_protocol_rejected kind=chat reason=content_type',
                 )
+                _stream_error_local.category = 'protocol_error'
                 yield ('error', 'NVIDIA API returned an invalid stream. Try again later.')
                 return
             saw_done = False
@@ -2254,6 +2456,7 @@ def _stream_nvidia(model_id, messages, max_tokens=1024, temperature=0.7):
                     raise ProviderStreamError('provider event was not an object')
                 if 'error' in obj:
                     log.warning('NVIDIA chat API returned a streaming error event')
+                    _stream_error_local.category = 'provider_error'
                     yield ('error', 'NVIDIA API stream failed. Try again later.')
                     return
                 choices = obj.get('choices', [])
@@ -2262,14 +2465,9 @@ def _stream_nvidia(model_id, messages, max_tokens=1024, temperature=0.7):
                 if choices:
                     if not isinstance(choices[0], dict):
                         raise ProviderStreamError('provider choice was not an object')
-                    delta = choices[0].get('delta')
-                    if delta is None:
-                        delta = {}
-                    if not isinstance(delta, dict):
-                        raise ProviderStreamError('provider delta was not an object')
-                    chunk = delta.get('content')
-                    if chunk is not None and not isinstance(chunk, str):
-                        raise ProviderStreamError('provider content was not text')
+                    chunk, reasoning = parse_stream_delta(choices[0].get('delta'))
+                    if reasoning:
+                        yield ('reasoning', reasoning)
                     if chunk:
                         yield ('chunk', chunk)
                 usage = obj.get('usage')
@@ -2283,15 +2481,22 @@ def _stream_nvidia(model_id, messages, max_tokens=1024, temperature=0.7):
                 security_log.warning(
                     'event=provider_protocol_rejected kind=chat reason=incomplete',
                 )
+                _stream_error_local.category = 'protocol_error'
                 yield ('error', 'NVIDIA API stream ended unexpectedly. Try again later.')
     except ProviderStreamError:
         log.warning('NVIDIA chat API stream exceeded bounds or violated framing')
         security_log.warning(
             'event=provider_protocol_rejected kind=chat reason=bounds_or_shape',
         )
+        _stream_error_local.category = 'protocol_error'
         yield ('error', 'NVIDIA API returned an invalid stream. Try again later.')
+    except requests.Timeout:
+        log.warning('NVIDIA chat API request timed out')
+        _stream_error_local.category = 'timeout'
+        yield ('error', 'NVIDIA API request timed out. Try again later.')
     except requests.RequestException:
         log.warning('NVIDIA chat API request failed', exc_info=True)
+        _stream_error_local.category = 'network_error'
         yield ('error', 'NVIDIA API request failed. Try again later.')
 
 
@@ -3053,6 +3258,16 @@ def _close_pending_send(
         ])
 
 
+def _bounded_assistant_reasoning(reply_text, reasoning_content, response_meta):
+    """Keep the stored reply and reasoning within the existing text reservation."""
+    reasoning = reasoning_content or ''
+    bounded = reasoning[:max(0, settings.CHAT_MAX_ASSISTANT_CHARS - len(reply_text))]
+    meta = dict(response_meta) if isinstance(response_meta, dict) else {}
+    if len(bounded) < len(reasoning):
+        meta['reasoning_truncated'] = True
+    return bounded, meta
+
+
 def _save_assistant_reply(
     convo_id,
     reply_text,
@@ -3061,11 +3276,15 @@ def _save_assistant_reply(
     user_id,
     lease_token,
     generation_request_id,
+    model_id='',
+    reasoning_content='',
+    response_meta=None,
     terminal_state=GenerationRequest.STATE_COMPLETED,
     outcome_code='completed',
 ):
     """Persist an assistant message and touch the conversation (setting the
     title from `title_snippet` if it's still the placeholder)."""
+    reasoning_content, response_meta = _bounded_assistant_reasoning(reply_text, reasoning_content, response_meta)
     User = get_user_model()
     with transaction.atomic():
         ChatStorageGate.objects.select_for_update().get(pk=1)
@@ -3077,13 +3296,16 @@ def _save_assistant_reply(
         assistant_msg = Message.objects.create(
             conversation_id=convo_id,
             role='assistant',
+            model_id=model_id or convo_obj.model_id,
             content=reply_text,
+            reasoning_content=reasoning_content,
+            response_meta=response_meta,
         )
         _consume_generation_reservation(
             convo_id,
             lease_token,
             generation_request_id,
-            byte_amount=_utf8_size(reply_text),
+            byte_amount=_utf8_size(reply_text) + _utf8_size(reasoning_content),
         )
         now = timezone.now()
         updated = GenerationRequest.objects.filter(
@@ -3117,10 +3339,14 @@ def _replace_regenerated_reply(
     lease_token,
     generation_request_id,
     consumes_reservation,
+    model_id='',
+    reasoning_content='',
+    response_meta=None,
     terminal_state=GenerationRequest.STATE_COMPLETED,
     outcome_code='completed',
 ):
     """Commit a regenerated branch only after replacement text exists."""
+    reasoning_content, response_meta = _bounded_assistant_reasoning(reply_text, reasoning_content, response_meta)
     with transaction.atomic():
         ChatStorageGate.objects.select_for_update().get(pk=1)
         get_user_model().objects.select_for_update().only('pk').get(pk=user_id)
@@ -3141,7 +3367,10 @@ def _replace_regenerated_reply(
         assistant_msg = Message.objects.create(
             conversation_id=convo_id,
             role='assistant',
+            model_id=model_id or convo_obj.model_id,
             content=reply_text,
+            reasoning_content=reasoning_content,
+            response_meta=response_meta,
         )
         # Validate the lease even when this replacement does not consume a new
         # message slot. An expired worker must never be able to resurrect and
@@ -3151,7 +3380,7 @@ def _replace_regenerated_reply(
             lease_token,
             generation_request_id,
             message_amount=int(consumes_reservation),
-            byte_amount=max(0, _utf8_size(reply_text) - replaced_bytes),
+            byte_amount=max(0, _utf8_size(reply_text) + _utf8_size(reasoning_content) - replaced_bytes),
         )
         now = timezone.now()
         updated = GenerationRequest.objects.filter(
@@ -3304,10 +3533,22 @@ def send_message(request, pk):
         return Response({'error': 'Documents exceed the combined extracted-text limit.'}, status=400)
 
     effective_model = override_model or convo.model_id
-    if effective_model not in MODEL_IDS:
-        return _unavailable_model_response()
+    if effective_model not in active_chat_model_ids():
+        return _unavailable_model_response(
+            effective_model,
+            has_images=any(
+                a.kind in (Attachment.KIND_IMAGE, Attachment.KIND_GENERATED)
+                for a in attachments
+            ),
+        )
     if effective_model in unavailable_model_ids():
-        return _unavailable_model_response()
+        return _unavailable_model_response(
+            effective_model,
+            has_images=any(
+                a.kind in (Attachment.KIND_IMAGE, Attachment.KIND_GENERATED)
+                for a in attachments
+            ),
+        )
 
     for attachment in attachments:
         if attachment.kind == Attachment.KIND_DOCUMENT and not attachment.extracted_text.strip():
@@ -3544,36 +3785,192 @@ def send_message(request, pk):
     user_msg_id = user_msg.id
     convo_id = convo.id
     model_id = convo.model_id
-    gen_kwargs = {'max_tokens': convo.max_tokens, 'temperature': convo.temperature}
+    gen_kwargs = {
+        'max_tokens': convo.max_tokens,
+        'temperature': convo.temperature,
+    }
+    if convo.top_p is not None:
+        gen_kwargs['top_p'] = convo.top_p
+    if convo.reasoning_effort:
+        gen_kwargs['reasoning_effort'] = convo.reasoning_effort
+    if convo.reasoning_enabled is not None:
+        gen_kwargs['reasoning_enabled'] = convo.reasoning_enabled
+
+    allow_fallback_req = request.data.get('allow_fallback') is True
+    user_fallback_opt_in = (
+        allow_fallback_req
+        and ChatPreference.objects.filter(
+            user_id=request.user.pk, fallback_enabled=True,
+        ).exists()
+    )
+    attachment_specs = [
+        (attachment.kind, attachment.mime_type, attachment.size)
+        for attachment in attachments
+    ]
+    image_attachment_count = sum(
+        kind in (Attachment.KIND_IMAGE, Attachment.KIND_GENERATED)
+        for kind, _mime, _size in attachment_specs
+    )
     title_snippet = user_text or (
         attachments[0].original_name if attachments else None
     )
 
+    def _pick_compatible_fallback(failed_model_id):
+        if not user_fallback_opt_in:
+            return None
+        original_spec = get_chat_model_spec(failed_model_id, include_archived=True)
+        original_provider = (original_spec or {}).get('provider', 'nvidia')
+        suggestions = suggest_compatible_replacements(
+            failed_model_id,
+            requires_vision=image_attachment_count > 0,
+            down_ids=unavailable_model_ids(),
+            limit=5,
+        )
+        for candidate in suggestions:
+            cand_id = candidate['id']
+            cand_spec = get_chat_model_spec(cand_id)
+            if cand_spec is None or cand_spec.get('provider') != original_provider:
+                continue
+            caps = cand_spec.get('capabilities') or {}
+            if image_attachment_count > caps.get('max_images', 0):
+                continue
+            if any(
+                attachment_capability_issue(cand_id, kind, mime, size) is not None
+                for kind, mime, size in attachment_specs
+            ):
+                continue
+            return cand_id
+        return None
+
     def event_stream():
         full_text = []
+        full_reasoning = []
         reply_chars = 0
+        reasoning_chars = 0
         errored = None
+        error_category = ''
+        actual_model_id = model_id
+        fallback_from = None
+        started_at = time.monotonic()
+        first_content_at = None
         try:
             yield _sse({'user_message': MessageSerializer(user_msg).data})
             lifecycle.start_provider()
-            for kind, value in _stream_nvidia(model_id, history, **gen_kwargs):
-                lifecycle.heartbeat()
-                if kind == 'chunk':
-                    if reply_chars + len(value) > settings.CHAT_MAX_ASSISTANT_CHARS:
-                        errored = 'NVIDIA response exceeded the configured output limit.'
+            attempts = 0
+            current_model_id = model_id
+            current_kwargs = dict(gen_kwargs)
+            while True:
+                attempts += 1
+                attempt_started = time.monotonic()
+                attempt_ttft = None
+                attempt_errored = None
+                attempt_category = ''
+                attempt_usage = None
+                for kind, value in _stream_nvidia(current_model_id, history, **current_kwargs):
+                    lifecycle.heartbeat()
+                    if kind == 'chunk':
+                        if first_content_at is None:
+                            first_content_at = time.monotonic()
+                        if attempt_ttft is None:
+                            attempt_ttft = round((time.monotonic() - attempt_started) * 1000)
+                        if reply_chars + len(value) > settings.CHAT_MAX_ASSISTANT_CHARS:
+                            attempt_errored = 'NVIDIA response exceeded the configured output limit.'
+                            attempt_category = 'output_limit'
+                            break
+                        full_text.append(value)
+                        reply_chars += len(value)
+                        yield _sse({'chunk': value})
+                    elif kind == 'reasoning':
+                        if first_content_at is None:
+                            first_content_at = time.monotonic()
+                        if attempt_ttft is None:
+                            attempt_ttft = round((time.monotonic() - attempt_started) * 1000)
+                        if reasoning_chars < settings.CHAT_MAX_ASSISTANT_CHARS:
+                            remaining = settings.CHAT_MAX_ASSISTANT_CHARS - reasoning_chars
+                            piece = value[:remaining]
+                            full_reasoning.append(piece)
+                            reasoning_chars += len(piece)
+                            yield _sse({'reasoning_chunk': piece})
+                    elif kind == 'usage':
+                        attempt_usage = value
+                        lifecycle.record_usage(value)
+                    elif kind == 'error':
+                        attempt_errored = value
+                        attempt_category = _take_stream_error_category()
                         break
-                    full_text.append(value)
-                    reply_chars += len(value)
-                    yield _sse({'chunk': value})
-                elif kind == 'usage':
-                    lifecycle.record_usage(value)
-                elif kind == 'error':
-                    errored = value
-                    break
+
+                attempt_duration_ms = round((time.monotonic() - attempt_started) * 1000)
+                record_model_request_metric(
+                    model_id=current_model_id,
+                    modality=AIModel.MODALITY_CHAT,
+                    succeeded=attempt_errored is None and bool(full_text),
+                    error_category=attempt_category if attempt_errored else '',
+                    duration_ms=attempt_duration_ms,
+                    ttft_ms=attempt_ttft,
+                    usage=attempt_usage,
+                    day=usage_day,
+                )
+
+                can_fallback = (
+                    attempt_errored is not None
+                    and attempts == 1
+                    and not full_text
+                    and not full_reasoning
+                    and attempt_category in {'overloaded', 'throttled', 'timeout', 'provider_error', 'network_error'}
+                )
+                fallback_target = _pick_compatible_fallback(current_model_id) if can_fallback else None
+                if fallback_target is not None:
+                    fb_reservation = _reserve_provider_call(
+                        request,
+                        'chat',
+                        prompt_characters,
+                        token_reservation=token_reservation,
+                        day=usage_day,
+                    )
+                    if fb_reservation is None:
+                        # Reconcile attempt 1's token reservation before starting attempt 2
+                        # so neither reservation is leaked or double-counted.
+                        _finalize_provider_usage(
+                            request.user.pk, usage_day, token_reservation, attempt_usage,
+                        )
+                        lifecycle.usage = None
+                        fallback_from = current_model_id
+                        current_model_id = fallback_target
+                        actual_model_id = fallback_target
+                        fb_limits = get_model_generation_limits(fallback_target)
+                        fb_temp = min(
+                            max(convo.temperature, fb_limits['temperature']['min']),
+                            fb_limits['temperature']['max'],
+                        )
+                        fb_max_tok = min(
+                            max(convo.max_tokens, fb_limits['max_tokens']['min']),
+                            fb_limits['max_tokens']['max'],
+                        )
+                        current_kwargs = {
+                            'max_tokens': fb_max_tok,
+                            'temperature': fb_temp,
+                        }
+                        history[:] = _bounded_history(all_msgs, model_id=fallback_target)
+                        if convo.system_prompt:
+                            history.insert(0, {'role': 'system', 'content': convo.system_prompt})
+                        started_at = time.monotonic()
+                        yield _sse({
+                            'fallback': {
+                                'from_model_id': fallback_from,
+                                'to_model_id': fallback_target,
+                                'reason': attempt_category,
+                            },
+                        })
+                        continue
+
+                errored = attempt_errored
+                error_category = attempt_category
+                break
         except GeneratorExit:
             # Client hit Stop (or dropped). Keep the exchange: persist what the
             # model already produced so a refetch shows the partial reply.
             partial = ''.join(full_text)
+            partial_reasoning = ''.join(full_reasoning)
             if partial:
                 _save_assistant_reply(
                     convo_id,
@@ -3582,6 +3979,13 @@ def send_message(request, pk):
                     user_id=request.user.pk,
                     lease_token=lease_token,
                     generation_request_id=generation_request.pk,
+                    model_id=actual_model_id,
+                    reasoning_content=partial_reasoning,
+                    response_meta={
+                        'duration_ms': round((time.monotonic() - started_at) * 1000),
+                        'partial': True,
+                        **({'fallback_from': fallback_from} if fallback_from else {}),
+                    },
                     terminal_state=GenerationRequest.STATE_CANCELED,
                     outcome_code='client_disconnected_partial',
                 )
@@ -3615,12 +4019,13 @@ def send_message(request, pk):
                 generation_request.pk,
                 user_msg_id,
                 GenerationRequest.STATE_FAILED,
-                'provider_error',
+                error_category or 'provider_error',
             )
             yield _sse({'error': errored})
             return
 
         reply_text = ''.join(full_text)
+        reasoning_text = ''.join(full_reasoning)
         if not reply_text:
             _close_pending_send(
                 generation_request.pk,
@@ -3631,6 +4036,18 @@ def send_message(request, pk):
             yield _sse({'error': 'NVIDIA returned an empty response.'})
             return
 
+        duration_ms = round((time.monotonic() - started_at) * 1000)
+        ttft_ms = (
+            round((first_content_at - started_at) * 1000)
+            if first_content_at is not None else None
+        )
+        normalized_usage = normalize_usage(lifecycle.last_usage) if lifecycle.last_usage else None
+        response_meta = {
+            'duration_ms': duration_ms,
+            **({'ttft_ms': ttft_ms} if ttft_ms is not None else {}),
+            **({'usage': normalized_usage} if normalized_usage else {}),
+            **({'fallback_from': fallback_from} if fallback_from else {}),
+        }
         assistant_msg, convo_obj = _save_assistant_reply(
             convo_id,
             reply_text,
@@ -3638,6 +4055,9 @@ def send_message(request, pk):
             user_id=request.user.pk,
             lease_token=lease_token,
             generation_request_id=generation_request.pk,
+            model_id=actual_model_id,
+            reasoning_content=reasoning_text,
+            response_meta=response_meta,
         )
         user_msg_fresh = Message.objects.prefetch_related('attachments').get(
             id=user_msg_id,
@@ -3704,7 +4124,7 @@ def message_detail(request, pk):
             pk=msg.pk,
             conversation__user=request.user,
         )
-        additional_bytes = max(0, _utf8_size(new_content) - msg.content_bytes)
+        additional_bytes = max(0, _utf8_size(new_content) - _utf8_size(msg.content))
         byte_conflict = _chat_message_byte_quota_conflict(
             request.user.pk,
             msg.conversation_id,
@@ -3766,8 +4186,8 @@ def regenerate_message(request, pk):
     target = get_object_or_404(Message, pk=pk, conversation__user=request.user)
     convo = target.conversation
 
-    if convo.model_id not in MODEL_IDS or convo.model_id in unavailable_model_ids():
-        return _unavailable_model_response()
+    if convo.model_id not in active_chat_model_ids() or convo.model_id in unavailable_model_ids():
+        return _unavailable_model_response(convo.model_id)
 
     if (response := _provider_disclosure_required_response(request)) is not None:
         return response
@@ -3921,11 +4341,19 @@ def regenerate_message(request, pk):
     target_role = target.role
     anchor_id = anchor.id
     gen_kwargs = {'max_tokens': convo.max_tokens, 'temperature': convo.temperature}
+    if convo.top_p is not None:
+        gen_kwargs['top_p'] = convo.top_p
+    if convo.reasoning_effort:
+        gen_kwargs['reasoning_effort'] = convo.reasoning_effort
+    if convo.reasoning_enabled is not None:
+        gen_kwargs['reasoning_enabled'] = convo.reasoning_enabled
 
     def persist_replacement(
         text,
         terminal_state=GenerationRequest.STATE_COMPLETED,
         outcome_code='completed',
+        reasoning_content='',
+        response_meta=None,
     ):
         return _replace_regenerated_reply(
             convo_id,
@@ -3937,37 +4365,64 @@ def regenerate_message(request, pk):
             lease_token=lease_token,
             generation_request_id=generation_request.pk,
             consumes_reservation=bool(regeneration_reservation),
+            model_id=model_id,
+            reasoning_content=reasoning_content,
+            response_meta=response_meta,
             terminal_state=terminal_state,
             outcome_code=outcome_code,
         )
 
     def event_stream():
         full_text = []
+        full_reasoning = []
         reply_chars = 0
+        reasoning_chars = 0
         errored = None
+        error_category = ''
+        started_at = time.monotonic()
+        first_content_at = None
         try:
             lifecycle.start_provider()
             for kind, value in _stream_nvidia(model_id, history, **gen_kwargs):
                 lifecycle.heartbeat()
                 if kind == 'chunk':
+                    if first_content_at is None:
+                        first_content_at = time.monotonic()
                     if reply_chars + len(value) > settings.CHAT_MAX_ASSISTANT_CHARS:
                         errored = 'NVIDIA response exceeded the configured output limit.'
+                        error_category = 'output_limit'
                         break
                     full_text.append(value)
                     reply_chars += len(value)
                     yield _sse({'chunk': value})
+                elif kind == 'reasoning':
+                    if first_content_at is None:
+                        first_content_at = time.monotonic()
+                    if reasoning_chars < settings.CHAT_MAX_ASSISTANT_CHARS:
+                        remaining = settings.CHAT_MAX_ASSISTANT_CHARS - reasoning_chars
+                        piece = value[:remaining]
+                        full_reasoning.append(piece)
+                        reasoning_chars += len(piece)
+                        yield _sse({'reasoning_chunk': piece})
                 elif kind == 'usage':
                     lifecycle.record_usage(value)
                 elif kind == 'error':
                     errored = value
+                    error_category = _take_stream_error_category()
                     break
         except GeneratorExit:
             partial = ''.join(full_text)
+            partial_reasoning = ''.join(full_reasoning)
             if partial:
                 persist_replacement(
                     partial,
                     GenerationRequest.STATE_CANCELED,
                     'client_disconnected_partial',
+                    reasoning_content=partial_reasoning,
+                    response_meta={
+                        'duration_ms': round((time.monotonic() - started_at) * 1000),
+                        'partial': True,
+                    },
                 )
             else:
                 _mark_generation_request_terminal(
@@ -3991,17 +4446,34 @@ def regenerate_message(request, pk):
             yield _sse({'error': 'The response stream failed. Try again later.'})
             return
 
+        duration_ms = round((time.monotonic() - started_at) * 1000)
+        ttft_ms = (
+            round((first_content_at - started_at) * 1000)
+            if first_content_at is not None else None
+        )
+        record_model_request_metric(
+            model_id=model_id,
+            modality=AIModel.MODALITY_CHAT,
+            succeeded=errored is None and bool(full_text),
+            error_category=error_category if errored else '',
+            duration_ms=duration_ms,
+            ttft_ms=ttft_ms,
+            usage=lifecycle.last_usage,
+            day=usage_day,
+        )
+
         if errored is not None:
             log.warning('NVIDIA regenerate error for convo=%s: %s', convo_id, errored)
             _mark_generation_request_terminal(
                 generation_request.pk,
                 GenerationRequest.STATE_FAILED,
-                'provider_error',
+                error_category or 'provider_error',
             )
             yield _sse({'error': errored})
             return
 
         reply_text = ''.join(full_text)
+        reasoning_text = ''.join(full_reasoning)
         if not reply_text:
             _mark_generation_request_terminal(
                 generation_request.pk,
@@ -4011,7 +4483,17 @@ def regenerate_message(request, pk):
             yield _sse({'error': 'NVIDIA returned an empty response.'})
             return
 
-        assistant_msg, convo_obj = persist_replacement(reply_text)
+        normalized_usage = normalize_usage(lifecycle.last_usage) if lifecycle.last_usage else None
+        response_meta = {
+            'duration_ms': duration_ms,
+            **({'ttft_ms': ttft_ms} if ttft_ms is not None else {}),
+            **({'usage': normalized_usage} if normalized_usage else {}),
+        }
+        assistant_msg, convo_obj = persist_replacement(
+            reply_text,
+            reasoning_content=reasoning_text,
+            response_meta=response_meta,
+        )
         yield _sse({
             'done': True,
             'assistant_message': MessageSerializer(assistant_msg).data,
@@ -4068,6 +4550,7 @@ def export_account(request):
     ).order_by('created_at', 'id')
     usage_rows = DailyAIUsage.objects.filter(user_id=user_id).order_by('day', 'id')
     sessions = AuthenticatedSession.objects.filter(user_id=user_id).order_by('login_at')
+    comparison_feedback = ModelComparisonFeedback.objects.filter(user_id=user_id).order_by('created_at', 'id')
 
     conversation_stats = conversations.aggregate(
         count=Count('id'),
@@ -4097,6 +4580,7 @@ def export_account(request):
         'generation_requests': generation_count,
         'ai_usage_days': usage_count,
         'sessions': session_stats['count'],
+        'comparison_feedback': comparison_feedback.count(),
     }
     record_count = sum(counts.values())
     export_characters = sum((
@@ -4131,7 +4615,8 @@ def export_account(request):
         'archived_days', 'updated_at',
     ).first()
     chat_preference = ChatPreference.objects.filter(user_id=user_id).values(
-        'default_model_id', 'default_temperature', 'default_max_tokens', 'updated_at',
+        'default_model_id', 'default_temperature', 'default_max_tokens',
+        'default_top_p', 'fallback_enabled', 'updated_at',
     ).first()
     acceptance = ProviderDisclosureAcceptance.objects.filter(user_id=user_id).values(
         'version', 'accepted_at',
@@ -4174,6 +4659,8 @@ def export_account(request):
             'default_chat_max_tokens': (
                 chat_preference['default_max_tokens'] if chat_preference else None
             ),
+            'default_chat_top_p': chat_preference['default_top_p'] if chat_preference else None,
+            'fallback_enabled': bool(chat_preference and chat_preference['fallback_enabled']),
             'archived_chat_retention_days': retention['archived_days'] if retention else 0,
             'archived_chat_retention_updated_at': (
                 _export_timestamp(retention['updated_at']) if retention else None
@@ -4246,6 +4733,9 @@ def export_account(request):
             'system_prompt': item.system_prompt,
             'temperature': item.temperature,
             'max_tokens': item.max_tokens,
+            'top_p': item.top_p,
+            'reasoning_effort': item.reasoning_effort,
+            'reasoning_enabled': item.reasoning_enabled,
             'is_pinned': item.is_pinned,
             'archived_at': _export_timestamp(item.archived_at),
             'created_at': _export_timestamp(item.created_at),
@@ -4256,7 +4746,10 @@ def export_account(request):
             'id': item.pk,
             'conversation_id': item.conversation_id,
             'role': item.role,
+            'model_id': item.model_id,
             'content': item.content,
+            'reasoning_content': item.reasoning_content,
+            'response_meta': item.response_meta,
             'created_at': _export_timestamp(item.created_at),
         })
         yield b'],"attachments":['
@@ -4286,6 +4779,14 @@ def export_account(request):
             'completion_tokens': item.completion_tokens,
             'reserved_tokens': item.reserved_tokens,
             'unmetered_chat_requests': item.unmetered_chat_requests,
+        })
+        yield b'],"comparison_feedback":['
+        yield from records(comparison_feedback, lambda item: {
+            'id': item.pk,
+            'model_a': item.model_a,
+            'model_b': item.model_b,
+            'winner': item.winner,
+            'created_at': _export_timestamp(item.created_at),
         })
         yield b'],"sessions":['
         yield from records(sessions, lambda item: {
@@ -4339,7 +4840,7 @@ def export_conversation(request, pk):
     msgs = convo.messages.order_by('created_at').prefetch_related('attachments')
     message_stats = msgs.aggregate(
         count=Count('id'),
-        characters=Sum(Length('content')),
+        characters=Sum(Length('content') + Length('reasoning_content')),
     )
     attachment_stats = Attachment.objects.filter(
         message__conversation=convo,
@@ -4387,6 +4888,8 @@ def export_conversation(request, pk):
             ]
             if message.content:
                 lines.extend([message.content, ''])
+            if message.reasoning_content:
+                lines.extend(['**Provider reasoning:**', '', message.reasoning_content, ''])
             attachments = list(message.attachments.all())
             if attachments:
                 lines.append('**Attachments:**')
@@ -4412,7 +4915,19 @@ def export_conversation(request, pk):
 
 @api_view(['GET'])
 def list_image_models(request):
-    return Response({'models': IMAGE_GEN_MODELS, 'default': DEFAULT_IMAGE_GEN_MODEL_ID})
+    runtime_status = get_status()
+    models, catalog, archived = get_image_catalog(runtime_status=runtime_status)
+    return Response({
+        'models': models,
+        'catalog': catalog,
+        'archived_models': archived,
+        'default': default_image_model_id(models),
+        'availability_checked_at': runtime_status.get('checked_at'),
+        'availability_meta': {
+            'observation_frequency': 'twice_weekly',
+            'stale': runtime_status.get('state') == 'stale',
+        },
+    })
 
 
 # Total wall-clock we're willing to spend on one generation, including NVCF
@@ -4556,39 +5071,28 @@ def _nvcf_generate(url, payload):
 @ratelimit(key='user', rate='10/m', block=False)
 def generate_image(request):
     if (r := _rate_limited(request)): return r
-    prompt = (request.data.get('prompt') or '').strip()
-    if not prompt:
-        return Response({'error': 'prompt is required'}, status=400)
-    if len(prompt) > 2000:
-        return Response({'error': 'prompt too long (max 2000 chars)'}, status=400)
-
-    model_id = request.data.get('model_id') or DEFAULT_IMAGE_GEN_MODEL_ID
-    if model_id not in IMAGE_GEN_MODEL_IDS:
+    runtime_status = get_status()
+    selectable_images, _, _ = get_image_catalog(runtime_status=runtime_status)
+    model_id = request.data.get('model_id') or default_image_model_id(selectable_images)
+    if not model_id:
+        return Response({'error': 'No image models are currently available.'}, status=503)
+    spec = get_image_model_spec(model_id, include_archived=True, runtime_status=runtime_status)
+    if spec is None:
         return Response({'error': f'Unknown image model: {model_id}'}, status=400)
-    spec = next(m for m in IMAGE_GEN_MODELS if m['id'] == model_id)
+    if not spec.get('selectable') or model_id in unavailable_image_model_ids(runtime_status):
+        return Response({
+            'error': spec.get('unavailable_reason') or 'This image model is currently unavailable.',
+            'code': 'image_model_unavailable',
+            'operational_status': spec.get('operational_status', 'temporarily_unavailable'),
+            'lifecycle_status': spec.get('lifecycle_status', 'archived'),
+        }, status=status.HTTP_409_CONFLICT)
 
-    try:
-        width = int(request.data.get('width') or 1024)
-        height = int(request.data.get('height') or 1024)
-        steps = int(request.data.get('steps') or spec['default_steps'])
-        seed = int(request.data.get('seed') or 0)
-    except (TypeError, ValueError):
-        return Response({'error': 'width/height/steps/seed must be integers'}, status=400)
-
-    allowed_dims = spec.get('allowed_dims')
-    if allowed_dims:
-        if width not in allowed_dims or height not in allowed_dims:
-            return Response(
-                {'error': f'{spec["name"]} only accepts these dimensions: {", ".join(map(str, allowed_dims))}.',
-                 'allowed_dims': allowed_dims},
-                status=400,
-            )
-    elif not (256 <= width <= 1536 and 256 <= height <= 1536):
-        return Response({'error': 'width and height must be between 256 and 1536'}, status=400)
-    if not (1 <= steps <= spec['max_steps']):
-        return Response({'error': f'steps must be 1..{spec["max_steps"]} for {spec["name"]}'}, status=400)
-    if not (0 <= seed <= 4_294_967_295):
-        return Response({'error': 'seed must be between 0 and 4294967295'}, status=400)
+    provider = get_provider(spec.get('provider', 'nvidia'))
+    validated, validation_err = provider.validate_image_request(spec, request.data)
+    if validation_err is not None:
+        error_payload, error_status = validation_err
+        return Response(error_payload, status=error_status)
+    prompt = validated['prompt']
 
     if (response := _provider_disclosure_required_response(request)) is not None:
         return response
@@ -4600,18 +5104,28 @@ def generate_image(request):
         return response
     if (r := _reserve_provider_call(request, 'image', len(prompt))): return r
 
-    payload = {
-        'prompt': prompt,
-        'width': width,
-        'height': height,
-        'seed': seed,
-        'steps': steps,
-    }
+    payload = provider.build_image_payload(spec, validated)
+    started = time.monotonic()
     data, err = _nvcf_generate(f'{settings.NVIDIA_GENAI_BASE}/{model_id}', payload)
+    duration_ms = round((time.monotonic() - started) * 1000)
     if err is not None:
+        record_model_request_metric(
+            model_id=model_id,
+            modality=AIModel.MODALITY_IMAGE,
+            succeeded=False,
+            error_category='provider_error',
+            duration_ms=duration_ms,
+        )
         return err
     b64 = _extract_image_b64(data)
     if not b64:
+        record_model_request_metric(
+            model_id=model_id,
+            modality=AIModel.MODALITY_IMAGE,
+            succeeded=False,
+            error_category='protocol_error',
+            duration_ms=duration_ms,
+        )
         log.warning('NVIDIA genai returned no image data (response_type=%s)', type(data).__name__)
         return Response({'error': 'NVIDIA image API returned no image data'},
                         status=status.HTTP_502_BAD_GATEWAY)
@@ -4665,11 +5179,24 @@ def generate_image(request):
         log.error('Generated image save failed for user=%s', request.user.pk)
         return Response({'error': 'Failed to save generated image.'}, status=500)
 
+    record_model_request_metric(
+        model_id=model_id,
+        modality=AIModel.MODALITY_IMAGE,
+        succeeded=True,
+        duration_ms=duration_ms,
+    )
+    response_params = {
+        'width': validated['width'],
+        'height': validated['height'],
+        'steps': validated['steps'],
+    }
+    if 'seed' in validated:
+        response_params['seed'] = validated['seed']
     return Response({
         'attachment': AttachmentSerializer(att).data,
         'model_id': model_id,
         'prompt': prompt,
-        'params': {'width': width, 'height': height, 'steps': steps, 'seed': seed},
+        'params': response_params,
     }, status=201)
 
 
@@ -4694,3 +5221,452 @@ def _extract_image_b64(data):
     if isinstance(data.get('b64_json'), str):
         return data['b64_json']
     return None
+
+
+@api_view(['POST'])
+@ratelimit(key='user', rate='20/m', block=False)
+def branch_conversation(request, pk):
+    """Create a new conversation branched from an existing one onto a compatible model."""
+    if (r := _rate_limited(request)): return r
+    source = get_object_or_404(Conversation, pk=pk, user=request.user)
+    requested_model = request.data.get('model_id') or source.model_id
+    if requested_model not in active_chat_model_ids():
+        return Response({'error': f'Unknown model_id: {requested_model}'}, status=status.HTTP_400_BAD_REQUEST)
+    if requested_model in unavailable_model_ids():
+        return _unavailable_model_response(requested_model)
+
+    up_to_id = request.data.get('up_to_message_id')
+    if up_to_id is not None and (isinstance(up_to_id, bool) or not isinstance(up_to_id, int) or up_to_id < 1):
+        return Response({'error': 'up_to_message_id must be a positive integer.'}, status=400)
+
+    title = (request.data.get('title') or '').strip()[:200]
+    if not title:
+        title = f'{source.title[:180]} (Branch)'
+
+    User = get_user_model()
+    with transaction.atomic():
+        ChatStorageGate.objects.select_for_update().get(pk=1)
+        User.objects.select_for_update().only('pk').get(pk=request.user.pk)
+        conversation_count = Conversation.objects.filter(user=request.user).count()
+        if conversation_count >= settings.CHAT_MAX_CONVERSATIONS_PER_USER:
+            return _chat_object_quota_response(
+                'conversations', conversation_count, settings.CHAT_MAX_CONVERSATIONS_PER_USER,
+            )
+
+        msgs_qs = source.messages.order_by('created_at', 'id').prefetch_related('attachments')
+        if up_to_id is not None:
+            if not source.messages.filter(pk=up_to_id).exists():
+                return Response({'error': 'up_to_message_id does not belong to this conversation.'}, status=404)
+            msgs_qs = msgs_qs.filter(pk__lte=up_to_id)
+        source_messages = list(msgs_qs[:settings.CHAT_MAX_MESSAGES_PER_CONVERSATION])
+
+        total_user_messages = Message.objects.filter(conversation__user=request.user).count()
+        if total_user_messages + len(source_messages) > settings.CHAT_MAX_MESSAGES_PER_USER:
+            return _chat_object_quota_response(
+                'messages_user', total_user_messages, settings.CHAT_MAX_MESSAGES_PER_USER,
+            )
+
+        copied_bytes = sum(msg.content_bytes for msg in source_messages)
+        now = timezone.now()
+        preference = ChatPreference.objects.filter(user_id=request.user.pk).first()
+        default_temp, default_max_tokens = _effective_generation_defaults(preference, requested_model)
+        branched = Conversation.objects.create(
+            user=request.user,
+            title=title,
+            model_id=requested_model,
+            system_prompt=source.system_prompt,
+            temperature=default_temp if default_temp is not None else source.temperature,
+            max_tokens=default_max_tokens if default_max_tokens is not None else source.max_tokens,
+        )
+        byte_conflict = _chat_message_byte_quota_conflict(
+            request.user.pk, branched.pk, copied_bytes, now,
+        )
+        if byte_conflict is not None:
+            transaction.set_rollback(True)
+            return byte_conflict
+
+        omitted_attachments = 0
+        for msg in source_messages:
+            if msg.attachments.exists():
+                omitted_attachments += msg.attachments.count()
+            Message.objects.create(
+                conversation=branched,
+                role=msg.role,
+                model_id=msg.model_id or (source.model_id if msg.role == 'assistant' else ''),
+                content=msg.content,
+                reasoning_content=msg.reasoning_content,
+                response_meta=msg.response_meta if isinstance(msg.response_meta, dict) else {},
+            )
+
+    payload = _conversation_data(branched)
+    payload['branched_from'] = source.pk
+    payload['omitted_attachments'] = omitted_attachments
+    return Response(payload, status=status.HTTP_201_CREATED)
+
+
+def _reserve_multiple_provider_calls(request, kind, prompt_characters, token_reservation, day, *, count):
+    reason = reserve_ai_request(
+        request.user,
+        kind,
+        prompt_characters=prompt_characters,
+        token_reservation=token_reservation,
+        day=day,
+        count=count,
+    )
+    if reason is None:
+        return None
+    if reason == 'disabled':
+        security_log.warning('event=ai_budget_blocked scope=disabled user_id=%s kind=%s', request.user.pk, kind)
+        return Response(
+            {'error': 'AI generation is temporarily paused by the administrator.'},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    reset_at, retry_after = next_reset()
+    scope = 'global' if reason.startswith('global_') else 'user'
+    security_log.warning(
+        'event=ai_budget_blocked scope=%s reason=%s user_id=%s kind=%s',
+        scope, reason, request.user.pk, kind,
+    )
+    message = (
+        'The service-wide daily AI budget has been reached. Try again after UTC midnight.'
+        if scope == 'global'
+        else 'Daily AI usage limit reached (comparison requires 2 chat requests). Try again after UTC midnight.'
+    )
+    response = Response(
+        {'error': message, 'code': reason, 'resets_at': reset_at.isoformat().replace('+00:00', 'Z')},
+        status=status.HTTP_429_TOO_MANY_REQUESTS,
+    )
+    response['Retry-After'] = str(retry_after)
+    return response
+
+
+_COMPARE_CONCURRENCY_LOCK = threading.Lock()
+_ACTIVE_COMPARE_USERS = set()
+_MAX_GLOBAL_CONCURRENT_COMPARES = 4
+
+
+@api_view(['POST'])
+@ratelimit(key='user', rate='15/m', block=False)
+def compare_models(request):
+    """Explicitly run the same prompt against two approved available models side by side.
+
+    Consumes two chat requests from per-user and global daily quotas atomically.
+    """
+    if (r := _rate_limited(request)): return r
+    prompt = (request.data.get('prompt') or '').strip()
+    if not prompt:
+        return Response({'error': 'prompt is required'}, status=status.HTTP_400_BAD_REQUEST)
+    if len(prompt) > settings.CHAT_MAX_MESSAGE_CHARS:
+        return Response(
+            {'error': f'Prompt too long. Max {settings.CHAT_MAX_MESSAGE_CHARS} characters.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    raw_model_ids = request.data.get('model_ids')
+    if (
+        not isinstance(raw_model_ids, list)
+        or len(raw_model_ids) != 2
+        or any(not isinstance(mid, str) or not mid for mid in raw_model_ids)
+        or raw_model_ids[0] == raw_model_ids[1]
+    ):
+        return Response(
+            {'error': 'model_ids must contain exactly two distinct chat model IDs.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    active_ids = active_chat_model_ids()
+    down = unavailable_model_ids()
+    for mid in raw_model_ids:
+        if mid not in active_ids:
+            return Response({'error': f'Unknown or unapproved model_id: {mid}'}, status=status.HTTP_400_BAD_REQUEST)
+        if mid in down:
+            return _unavailable_model_response(mid)
+
+    attachment_ids = request.data.get('attachment_ids') or []
+    if isinstance(attachment_ids, list) and len(attachment_ids) > settings.CHAT_MAX_ATTACHMENTS_PER_MESSAGE:
+        return Response(
+            {'error': f'Too many attachments (max {settings.CHAT_MAX_ATTACHMENTS_PER_MESSAGE} per request).'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    attachments = _resolve_attachments(request.user, attachment_ids)
+    if attachments is None:
+        return Response({'error': 'Invalid attachment_ids — must be your own unlinked attachments.'}, status=400)
+    if sum(a.size for a in attachments) > settings.CHAT_MAX_ATTACHMENT_BYTES_PER_MESSAGE:
+        return Response({'error': 'Attachments exceed the 20 MB combined limit.'}, status=400)
+    if sum(len(a.extracted_text or '') for a in attachments) > settings.CHAT_MAX_DOCUMENT_CHARS_PER_MESSAGE:
+        return Response({'error': 'Documents exceed the combined extracted-text limit.'}, status=400)
+
+    image_count = sum(
+        att.kind in (Attachment.KIND_IMAGE, Attachment.KIND_GENERATED) for att in attachments
+    )
+    for mid in raw_model_ids:
+        for att in attachments:
+            if att.kind == Attachment.KIND_DOCUMENT and not att.extracted_text.strip():
+                return _attachment_capability_response(
+                    request, mid, ('document_text_unavailable', 'No readable text in document.'),
+                    response_status=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                )
+            issue = attachment_capability_issue(mid, att.kind, att.mime_type, att.size)
+            if issue:
+                return _attachment_capability_response(request, mid, issue)
+        caps = model_capabilities(mid) or {'max_images': 0}
+        if image_count > caps['max_images']:
+            return _attachment_capability_response(
+                request,
+                mid,
+                ('too_many_images_for_model', f"Model {mid} accepts at most {caps['max_images']} image(s)."),
+            )
+
+    if (response := _provider_disclosure_required_response(request)) is not None:
+        return response
+
+    raw_temp = request.data.get('temperature')
+    raw_max_tokens = request.data.get('max_tokens')
+    if raw_temp is not None and (
+        isinstance(raw_temp, bool)
+        or not isinstance(raw_temp, (int, float))
+        or not math.isfinite(raw_temp)
+    ):
+        return Response({'error': 'temperature must be a finite number.'}, status=400)
+    if raw_max_tokens is not None and (
+        isinstance(raw_max_tokens, bool) or not isinstance(raw_max_tokens, int)
+    ):
+        return Response({'error': 'max_tokens must be an integer.'}, status=400)
+    slot_kwargs = []
+    for mid in raw_model_ids:
+        gen = get_model_generation_limits(mid)
+        t_limits = gen['temperature']
+        tok_limits = gen['max_tokens']
+        temp = t_limits['default'] if raw_temp is None else min(max(float(raw_temp), t_limits['min']), t_limits['max'])
+        max_tok = tok_limits['default'] if raw_max_tokens is None else min(max(int(raw_max_tokens), tok_limits['min']), tok_limits['max'])
+        slot_kwargs.append({'temperature': temp, 'max_tokens': max_tok})
+
+    user_id = request.user.pk
+    with _COMPARE_CONCURRENCY_LOCK:
+        if user_id in _ACTIVE_COMPARE_USERS:
+            response = Response(
+                {'error': 'A model comparison is already running for your account. Wait for it to finish.'},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+            response['Retry-After'] = '5'
+            return response
+        if len(_ACTIVE_COMPARE_USERS) >= _MAX_GLOBAL_CONCURRENT_COMPARES:
+            response = Response(
+                {'error': 'Model comparison capacity is temporarily busy. Try again shortly.'},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+            response['Retry-After'] = '5'
+            return response
+        _ACTIVE_COMPARE_USERS.add(user_id)
+
+    prompt_chars = len(prompt) + sum(
+        len(a.extracted_text or '') for a in attachments if a.kind == Attachment.KIND_DOCUMENT
+    )
+    usage_day = timezone.localdate()
+    per_slot_reservation = max(
+        max(k['max_tokens'] for k in slot_kwargs),
+        settings.AI_CHAT_TOKEN_RESERVATION,
+    )
+    budget_response = _reserve_multiple_provider_calls(
+        request,
+        'chat',
+        prompt_chars,
+        per_slot_reservation,
+        usage_day,
+        count=2,
+    )
+    if budget_response is not None:
+        with _COMPARE_CONCURRENCY_LOCK:
+            _ACTIVE_COMPARE_USERS.discard(user_id)
+        return budget_response
+
+    messages_payload = [_build_api_message('user', prompt, attachments)]
+    # Preload model specs on the request thread so worker threads never touch the DB.
+    for mid in raw_model_ids:
+        get_chat_model_spec(mid, include_archived=True)
+
+    def compare_stream():
+        event_queue = queue.Queue()
+        stop_event = threading.Event()
+        finalized_slots = set()
+
+        def run_slot(slot_idx, mid, kwargs):
+            started = time.monotonic()
+            ttft_ms = None
+            content_chars = 0
+            reasoning_chars = 0
+            last_usage = None
+            errored = None
+            error_category = ''
+            event_queue.put({'slot': slot_idx, 'model_id': mid, 'type': 'slot_start'})
+            try:
+                for kind, value in _stream_nvidia(mid, messages_payload, **kwargs):
+                    if stop_event.is_set():
+                        break
+                    if kind == 'chunk':
+                        if ttft_ms is None:
+                            ttft_ms = round((time.monotonic() - started) * 1000)
+                        if content_chars + len(value) > settings.CHAT_MAX_ASSISTANT_CHARS:
+                            errored = 'Response exceeded output limit.'
+                            error_category = 'output_limit'
+                            break
+                        content_chars += len(value)
+                        event_queue.put({'slot': slot_idx, 'model_id': mid, 'chunk': value})
+                    elif kind == 'reasoning':
+                        if ttft_ms is None:
+                            ttft_ms = round((time.monotonic() - started) * 1000)
+                        if reasoning_chars < settings.CHAT_MAX_ASSISTANT_CHARS:
+                            piece = value[:settings.CHAT_MAX_ASSISTANT_CHARS - reasoning_chars]
+                            reasoning_chars += len(piece)
+                            event_queue.put({'slot': slot_idx, 'model_id': mid, 'reasoning_chunk': piece})
+                    elif kind == 'usage':
+                        last_usage = value
+                    elif kind == 'error':
+                        errored = value
+                        error_category = _take_stream_error_category()
+                        break
+            except Exception:
+                errored = 'Stream failed. Try again later.'
+                error_category = 'provider_error'
+            finally:
+                duration_ms = round((time.monotonic() - started) * 1000)
+                event_queue.put({
+                    '_slot_complete': {
+                        'slot': slot_idx,
+                        'model_id': mid,
+                        'errored': errored,
+                        'error_category': error_category if errored else '',
+                        'duration_ms': duration_ms,
+                        'ttft_ms': ttft_ms,
+                        'content_chars': content_chars,
+                        'usage': last_usage,
+                    },
+                })
+
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        futures = [
+            pool.submit(run_slot, 0, raw_model_ids[0], slot_kwargs[0]),
+            pool.submit(run_slot, 1, raw_model_ids[1], slot_kwargs[1]),
+        ]
+        finished = 0
+        try:
+            while finished < 2:
+                item = event_queue.get()
+                if '_slot_complete' in item:
+                    meta = item['_slot_complete']
+                    slot_idx = meta['slot']
+                    finalized_slots.add(slot_idx)
+                    _finalize_provider_usage(user_id, usage_day, per_slot_reservation, meta['usage'])
+                    record_model_request_metric(
+                        model_id=meta['model_id'],
+                        modality=AIModel.MODALITY_CHAT,
+                        succeeded=meta['errored'] is None and meta['content_chars'] > 0,
+                        error_category=meta['error_category'],
+                        duration_ms=meta['duration_ms'],
+                        ttft_ms=meta['ttft_ms'],
+                        usage=meta['usage'],
+                        day=usage_day,
+                    )
+                    if meta['errored']:
+                        yield _sse({
+                            'slot': slot_idx,
+                            'model_id': meta['model_id'],
+                            'slot_error': meta['errored'],
+                            'duration_ms': meta['duration_ms'],
+                            'ttft_ms': meta['ttft_ms'],
+                        })
+                    else:
+                        yield _sse({
+                            'slot': slot_idx,
+                            'model_id': meta['model_id'],
+                            'slot_done': True,
+                            'duration_ms': meta['duration_ms'],
+                            'ttft_ms': meta['ttft_ms'],
+                            'output_chars': meta['content_chars'],
+                            'usage': normalize_usage(meta['usage']) if meta['usage'] else None,
+                        })
+                    finished += 1
+                    continue
+                yield _sse(item)
+            yield _sse({'done': True, 'models': raw_model_ids})
+        except GeneratorExit:
+            stop_event.set()
+            raise
+        finally:
+            stop_event.set()
+            for future in futures:
+                future.cancel()
+            pool.shutdown(wait=False)
+            for idx in range(2):
+                if idx not in finalized_slots:
+                    _finalize_provider_usage(user_id, usage_day, per_slot_reservation, None)
+            with _COMPARE_CONCURRENCY_LOCK:
+                _ACTIVE_COMPARE_USERS.discard(user_id)
+
+    response = StreamingHttpResponse(compare_stream(), content_type='text/event-stream')
+    response['Cache-Control'] = 'no-cache, no-transform'
+    response['X-Accel-Buffering'] = 'no'
+    return response
+
+
+@api_view(['POST'])
+@ratelimit(key='user', rate='60/h', block=False)
+def compare_feedback(request):
+    """Persist optional privacy-free model preference feedback (no prompt/reply stored)."""
+    if (r := _rate_limited(request)): return r
+    model_a = request.data.get('model_a')
+    model_b = request.data.get('model_b')
+    winner = request.data.get('winner')
+    known = active_chat_model_ids()
+    if (
+        not isinstance(model_a, str)
+        or not isinstance(model_b, str)
+        or model_a == model_b
+        or model_a not in known
+        or model_b not in known
+    ):
+        return Response({'error': 'model_a and model_b must be distinct approved models.'}, status=400)
+    if winner not in {
+        ModelComparisonFeedback.WINNER_A,
+        ModelComparisonFeedback.WINNER_B,
+        ModelComparisonFeedback.WINNER_TIE,
+        ModelComparisonFeedback.WINNER_NEITHER,
+    }:
+        return Response({'error': 'winner must be a, b, tie, or neither.'}, status=400)
+    fb = ModelComparisonFeedback.objects.create(
+        user=request.user,
+        model_a=model_a,
+        model_b=model_b,
+        winner=winner,
+    )
+    return Response({'id': fb.pk, 'winner': fb.winner}, status=status.HTTP_201_CREATED)
+
+
+@api_view(['GET'])
+@ratelimit(key='user', rate='60/h', block=False)
+def admin_model_metrics(request):
+    """Sanitized, authenticated model-level analytics export for authorized admins.
+
+    Requires staff + 2FA + recent admin step-up authentication. Contains zero
+    prompts, responses, or user identifiers.
+    """
+    if (r := _rate_limited(request)): return r
+    from .recent_auth import recent_auth_seconds_remaining
+    from .twofactor import staff_2fa_verified
+
+    if not staff_2fa_verified(request) or recent_auth_seconds_remaining(request) <= 0:
+        security_log.warning(
+            'event=admin_access_denied actor=%s', actor_for_request(request),
+        )
+        return Response(
+            {'error': 'Staff 2FA and recent admin authentication are required.'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    raw_days = request.query_params.get('days', '30')
+    try:
+        days = int(raw_days)
+    except (TypeError, ValueError):
+        return Response({'error': 'days must be an integer between 1 and 400.'}, status=400)
+    if not 1 <= days <= 400:
+        return Response({'error': 'days must be between 1 and 400.'}, status=400)
+    return Response(build_model_analytics_summary(days=days))

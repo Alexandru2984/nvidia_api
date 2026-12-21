@@ -18,6 +18,7 @@ from chat.models import (
     DailyAIUsage,
     GenerationRequest,
     Message,
+    ModelComparisonFeedback,
     TwoFactor,
 )
 from chat.models_catalog import DEFAULT_MODEL_ID
@@ -38,6 +39,28 @@ def _body(response):
 
 @pytest.mark.django_db
 class TestAccountExport:
+    def test_exports_dynamic_model_data_and_only_owner_feedback(self, auth_client, user, other_user):
+        ChatPreference.objects.create(user=user, default_top_p=0.8, fallback_enabled=True)
+        convo = Conversation.objects.create(user=user, model_id=DEFAULT_MODEL_ID, top_p=0.8)
+        Message.objects.create(
+            conversation=convo, role='assistant', model_id=DEFAULT_MODEL_ID,
+            content='Answer', reasoning_content='Reasoning', response_meta={'usage': {'total_tokens': 3}},
+        )
+        own = ModelComparisonFeedback.objects.create(user=user, model_a='a/model', model_b='b/model', winner='a')
+        ModelComparisonFeedback.objects.create(user=other_user, model_a='other/model', model_b='b/model', winner='b')
+        _reauthenticate(auth_client)
+        response = auth_client.get('/api/account/export/')
+        assert response.status_code == 200
+        payload = json.loads(_body(response))
+        assert payload['preferences_and_security']['default_chat_top_p'] == 0.8
+        assert payload['preferences_and_security']['fallback_enabled'] is True
+        assert payload['conversations'][0]['top_p'] == 0.8
+        assert payload['messages'][0]['model_id'] == DEFAULT_MODEL_ID
+        assert payload['messages'][0]['reasoning_content'] == 'Reasoning'
+        assert payload['messages'][0]['response_meta'] == {'usage': {'total_tokens': 3}}
+        assert payload['counts']['comparison_feedback'] == 1
+        assert [item['id'] for item in payload['comparison_feedback']] == [own.pk]
+
     def test_requires_authentication_and_recent_strong_auth(self, client, auth_client):
         assert client.get('/api/account/export/').status_code in (401, 403)
 

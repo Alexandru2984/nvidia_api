@@ -15,6 +15,7 @@ from django.utils import timezone
 from chat.admin_audit import audit_event_is_valid, security_log
 from chat.auth_mail import expire_auth_mail_budget
 from chat.file_deletions import retry_pending_file_deletion
+from chat.model_registry import sync_from_signed_status
 from chat.models import (
     AccountDeletionRequest,
     AdminAuditEvent,
@@ -29,6 +30,8 @@ from chat.models import (
     GenerationRequest,
     GlobalAIUsage,
     Message,
+    ModelAvailabilityEvent,
+    ModelDailyMetric,
     PendingFileDeletion,
     PasswordReset,
     RegistrationInvite,
@@ -423,6 +426,27 @@ class Command(BaseCommand):
                         )
                     ),
                 )
+
+        # Prune bounded model availability history and daily model metrics, and
+        # sync the verified signed probe artifact when available.
+        model_event_cutoff = now - timedelta(
+            days=getattr(settings, 'MODEL_AVAILABILITY_EVENT_RETENTION_DAYS', 180),
+        )
+        expired_model_events = list(
+            ModelAvailabilityEvent.objects.filter(occurred_at__lt=model_event_cutoff)
+            .order_by('occurred_at', 'id')
+            .values_list('pk', flat=True)[:usage_delete_batch_size]
+        )
+        if expired_model_events:
+            ModelAvailabilityEvent.objects.filter(pk__in=expired_model_events).delete()
+        expired_model_metrics = list(
+            ModelDailyMetric.objects.filter(day__lt=global_usage_cutoff)
+            .order_by('day', 'id')
+            .values_list('pk', flat=True)[:usage_delete_batch_size]
+        )
+        if expired_model_metrics:
+            ModelDailyMetric.objects.filter(pk__in=expired_model_metrics).delete()
+        sync_from_signed_status(dry_run=False)
 
         self.stdout.write(self.style.SUCCESS(
             f'Deleted {deleted_attachments} orphan attachments ({deleted_attachment_bytes / 1024 / 1024:.1f} MB), '

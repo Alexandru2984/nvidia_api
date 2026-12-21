@@ -48,6 +48,17 @@ def test_auth_me_exposes_minimal_versioned_disclosure_state(client, user):
     }
 
 
+def test_previous_disclosure_version_requires_new_acknowledgement(user):
+    ProviderDisclosureAcceptance.objects.create(user=user, version=CURRENT_PROVIDER_DISCLOSURE_VERSION - 1)
+    client = _unaccepted_client(user)
+    state = client.get('/api/auth/me/').json()['provider_disclosure']
+    assert state['accepted'] is False
+    assert state['required_version'] == CURRENT_PROVIDER_DISCLOSURE_VERSION
+    response = client.post('/api/provider-disclosure/', {'version': CURRENT_PROVIDER_DISCLOSURE_VERSION}, format='json')
+    assert response.status_code == 200
+    assert response.json()['provider_disclosure']['accepted'] is True
+
+
 def test_acceptance_is_version_checked_idempotent_and_minimal(user):
     client = _unaccepted_client(user)
     wrong = client.post('/api/provider-disclosure/', {'version': True}, format='json')

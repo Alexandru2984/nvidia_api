@@ -44,6 +44,7 @@ class TestExportConversation:
 
     def test_export_returns_markdown(self, auth_client, populated_convo, caplog):
         caplog.set_level('WARNING', logger='security')
+        populated_convo.messages.filter(role='assistant').update(reasoning_content='Provider reasoning sample')
         _reauthenticate(auth_client)
         r = auth_client.get(f'/api/conversations/{populated_convo.id}/export/')
         assert r.status_code == 200
@@ -54,6 +55,7 @@ class TestExportConversation:
         assert 'hello back' in body
         assert 'how are you?' in body
         assert 'good thanks' in body
+        assert 'Provider reasoning sample' in body
         assert f'`{DEFAULT_MODEL_ID}`' in body
         assert any(
             'event=conversation_export_authorized' in record.message
