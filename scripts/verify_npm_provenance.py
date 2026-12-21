@@ -53,6 +53,8 @@ NON_PUSH_EVENT_BY_LOCATION = {
     "node_modules/node-releases": "schedule",
     "node_modules/playwright": "release",
     "node_modules/playwright-core": "release",
+    # npm/node-semver's reviewed release/v6 integration workflow.
+    "node_modules/semver": "workflow_dispatch",
     "node_modules/tinyglobby": "release",
     "node_modules/zod": "workflow_dispatch",
 }

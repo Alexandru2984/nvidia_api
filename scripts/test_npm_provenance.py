@@ -262,6 +262,19 @@ class NpmProvenanceTests(unittest.TestCase):
         with self.assertRaises(provenance.NpmProvenanceError):
             provenance.verify(report, self.lock, self.policy)
 
+    def test_semver_release_integration_requires_reviewed_dispatch_event(self) -> None:
+        self.location = "node_modules/semver"
+        self.write_lock(self.location)
+        package = self.package()
+        self.write_policy(package)
+        report = self.report(package)
+        with self.assertRaises(provenance.NpmProvenanceError):
+            provenance.verify(report, self.lock, self.policy)
+        slsa = self.payload(report, 1)
+        slsa["predicate"]["buildDefinition"]["internalParameters"]["github"]["event_name"] = "workflow_dispatch"
+        self.replace_payload(report, 1, slsa)
+        self.assertEqual(provenance.verify(report, self.lock, self.policy), (1, 0))
+
     def test_publisher_workflow_ref_ids_and_source_drift_fail(self) -> None:
         package = self.package()
         self.write_policy(package)
@@ -345,8 +358,8 @@ class NpmProvenanceTests(unittest.TestCase):
         packages, _ = parse_lock(LOCK)
         locked = {package.path: package for package in packages}
         policy = provenance.parse_policy(POLICY)
-        self.assertEqual(len(packages), 276)
-        self.assertEqual(len(policy), 58)
+        self.assertEqual(len(packages), 278)
+        self.assertEqual(len(policy), 59)
         for entry in policy:
             package = locked[entry.location]
             self.assertEqual(
