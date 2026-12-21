@@ -1112,6 +1112,34 @@ class SecurityMonitorTests(unittest.TestCase):
         )
         self.assertIn('model_status_health', issues)
 
+    def test_model_lifecycle_probe_events_alert_privately_with_dedup(self):
+        journal = '\n'.join([
+            'event=model_probe_discovered count=3',
+            'event=model_probe_eol count=1',
+            'event=model_probe_outage count=2',
+            'event=model_probe_recovery count=1',
+            'event=model_probe_image_changed unavailable=1',
+        ])
+        issues = monitor.evaluate(self.backups, self.restore_log, journal)
+        expected_keys = {
+            'model_probe_discovered',
+            'model_probe_eol',
+            'model_probe_outage',
+            'model_probe_recovery',
+            'model_probe_image_changed',
+        }
+        self.assertEqual(set(issues), expected_keys)
+        for key, text in issues.items():
+            self.assertNotIn('nvapi-', text)
+            self.assertNotIn('prompt', text.lower())
+        notify, _ = monitor.notification_plan(
+            issues,
+            {'last_sent': {k: 1000 for k in expected_keys}},
+            1100,
+            86400,
+        )
+        self.assertEqual(notify, {})
+
 
 if __name__ == '__main__':
     unittest.main()

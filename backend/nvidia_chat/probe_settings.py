@@ -42,6 +42,13 @@ DEFAULT_CHARSET = 'utf-8'
 
 NVIDIA_API_KEY = _credential('nvidia-api-key')
 NVIDIA_API_URL = 'https://integrate.api.nvidia.com/v1/chat/completions'
+NVIDIA_MODELS_URL = 'https://integrate.api.nvidia.com/v1/models'
+NVIDIA_GENAI_BASE = 'https://ai.api.nvidia.com/v1/genai'
+NVIDIA_GENAI_STATUS_BASE = 'https://ai.api.nvidia.com/v1/status'
+NVIDIA_NVCF_FUNCTIONS_URL = 'https://api.nvcf.nvidia.com/v2/nvcf/functions'
+MODEL_PROBE_DISCOVERY_ENABLED = True
+MODEL_PROBE_IMAGES_ENABLED = True
+MODEL_PROBE_RETRY_BACKOFF_SECONDS = 1.5
 
 MODEL_STATUS_FILE = Path('/var/lib/aichat-model-probe/model_status.json')
 MODEL_STATUS_REQUIRED = False

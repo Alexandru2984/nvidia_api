@@ -24,7 +24,10 @@ class MessageSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Message
-        fields = ['id', 'role', 'content', 'created_at', 'attachments']
+        fields = [
+            'id', 'role', 'model_id', 'content', 'reasoning_content',
+            'response_meta', 'created_at', 'attachments',
+        ]
 
 
 class ConversationListSerializer(serializers.ModelSerializer):
@@ -43,5 +46,8 @@ class ConversationListSerializer(serializers.ModelSerializer):
 class ConversationMetadataSerializer(serializers.ModelSerializer):
     class Meta:
         model = Conversation
-        fields = ['id', 'title', 'model_id', 'system_prompt', 'temperature', 'max_tokens',
-                  'is_pinned', 'archived_at', 'created_at', 'updated_at']
+        fields = [
+            'id', 'title', 'model_id', 'system_prompt', 'temperature',
+            'max_tokens', 'top_p', 'reasoning_effort', 'reasoning_enabled',
+            'is_pinned', 'archived_at', 'created_at', 'updated_at',
+        ]

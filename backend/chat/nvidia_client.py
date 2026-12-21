@@ -86,9 +86,16 @@ def iter_sse_data(response):
 
 
 def chat_completion_payload(
-    model_id, messages, *, max_tokens=1024, temperature=0.7,
+    model_id,
+    messages,
+    *,
+    max_tokens=1024,
+    temperature=0.7,
+    top_p=None,
+    reasoning_effort=None,
+    chat_template_kwargs=None,
 ):
-    return {
+    payload = {
         'model': model_id,
         'messages': messages,
         'max_tokens': max_tokens,
@@ -96,6 +103,13 @@ def chat_completion_payload(
         'stream': True,
         'stream_options': {'include_usage': True},
     }
+    if top_p is not None:
+        payload['top_p'] = top_p
+    if reasoning_effort:
+        payload['reasoning_effort'] = reasoning_effort
+    if chat_template_kwargs:
+        payload['chat_template_kwargs'] = dict(chat_template_kwargs)
+    return payload
 
 
 def chat_completion_headers(api_key):

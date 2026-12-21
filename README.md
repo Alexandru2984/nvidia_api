@@ -2,10 +2,11 @@
 
 ![CI](https://github.com/Alexandru2984/nvidia_api/actions/workflows/ci.yml/badge.svg)
 
-A self-hosted chat UI for NVIDIA's NIM-hosted open models. Its conservative
-catalog currently tracks 20 documented chat endpoints and exposes only those
-verified by the private runtime probe. Pick a model, chat, and save private
-conversations per user. Deployed at `https://aichat.micutu.com`.
+A self-hosted chat UI for NVIDIA's NIM-hosted open models. Its database-backed
+catalog tracks curated models, discoveries, approval and lifecycle status, with
+production availability gated by the private signed runtime probe. Pick a
+model, chat, and save private conversations per user. Deployed at
+`https://aichat.micutu.com`.
 
 ## Stack
 
@@ -21,7 +22,8 @@ conversations per user. Deployed at `https://aichat.micutu.com`.
 ├── backend/
 │   ├── nvidia_chat/        # Django project (settings, urls, wsgi)
 │   ├── chat/               # the only app — models, views, serializers
-│   │   ├── models_catalog.py   # validated list of working NVIDIA model IDs
+│   │   ├── models_catalog.py   # curated bootstrap definitions and capability contracts
+│   │   ├── model_registry.py   # database-backed model lifecycle and availability
 │   │   └── migrations/
 │   ├── manage.py
 │   ├── requirements.txt
@@ -56,6 +58,20 @@ npm run dev   # vite dev server on :5173
 
 The Vite development server proxies `/api` and `/admin` to
 `http://127.0.0.1:8501`, keeping cookies and CSRF on one origin.
+
+## Model registry and generation
+
+Migrations seed the approved catalog and preserve historical conversation model
+IDs. Signed probe artifacts can be imported with `python manage.py
+sync_model_catalog`; `--dry-run` previews the import. Newly discovered models
+remain hidden pending administrator capability review. Transient provider
+errors update availability while preserving model lifecycle and history.
+
+The API supports model-specific generation parameters, provider reasoning,
+owner-scoped conversation branching and comparison of two approved models.
+Fallback requires both a saved opt-in preference and permission on the request.
+Comparison and fallback count additional provider requests against the existing
+budgets. Stored answer and reasoning text share the message byte quota.
 
 ## Privacy and data transparency
 

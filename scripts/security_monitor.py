@@ -1031,6 +1031,11 @@ def evaluate(
     model_status_invalid = journal.count('event=model_status_invalid')
     model_probe_degraded = journal.count('event=model_probe_degraded')
     model_probe_authorization = journal.count('event=model_probe_authorization_failed')
+    model_probe_discovered = journal.count('event=model_probe_discovered')
+    model_probe_eol = journal.count('event=model_probe_eol')
+    model_probe_outage = journal.count('event=model_probe_outage')
+    model_probe_recovery = journal.count('event=model_probe_recovery')
+    model_probe_image_changed = journal.count('event=model_probe_image_changed')
     model_probe_failures = (
         journal.count('aichat-model-probe.service: Failed with result')
         + journal.count('Failed to start AI Chat Hub NVIDIA model availability probe')
@@ -1157,6 +1162,26 @@ def evaluate(
     if model_probe_authorization:
         issues['model_probe_authorization'] = (
             'The NVIDIA model probe encountered an authorization or entitlement failure.'
+        )
+    if model_probe_discovered:
+        issues['model_probe_discovered'] = (
+            'New NVIDIA provider models were discovered and are awaiting administrative review.'
+        )
+    if model_probe_eol:
+        issues['model_probe_eol'] = (
+            'One or more NVIDIA catalog models reported an explicit end-of-life status.'
+        )
+    if model_probe_outage:
+        issues['model_probe_outage'] = (
+            'One or more previously available NVIDIA models became persistently unavailable.'
+        )
+    if model_probe_recovery:
+        issues['model_probe_recovery'] = (
+            'One or more previously unavailable NVIDIA models recovered.'
+        )
+    if model_probe_image_changed:
+        issues['model_probe_image_changed'] = (
+            'NVIDIA image-generation model availability changed.'
         )
     if model_probe_failures:
         issues['model_probe_failed'] = 'The scheduled NVIDIA model probe service failed.'

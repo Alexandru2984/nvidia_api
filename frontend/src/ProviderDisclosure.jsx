@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 
-export const PROVIDER_DISCLOSURE_VERSION = 1
+export const PROVIDER_DISCLOSURE_VERSION = 2
 
 export default function ProviderDisclosure({
   busy,
@@ -68,6 +68,7 @@ export default function ProviderDisclosure({
             <li>Your prompt and the relevant conversation context.</li>
             <li>Only documents and images marked as included.</li>
             <li>For image generation, your prompt and generation settings.</li>
+            <li>Model comparison sends the prompt to both selected NVIDIA models. A request may be retried on another compatible NVIDIA model when you enable fallback and allow it for that request.</li>
           </ul>
           <p>
             Do not continue with personal, confidential, or third-party data you are not allowed

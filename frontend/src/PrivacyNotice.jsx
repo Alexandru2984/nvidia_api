@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
 import useThemePreference from './useThemePreference'
 
-export const PRIVACY_NOTICE_VERSION = '2026-11-16.1'
+export const PRIVACY_NOTICE_VERSION = '2026-12-21.1'
 
 const SECURITY_CONTACT = 'https://github.com/Alexandru2984/nvidia_api/security/advisories/new'
 
@@ -48,7 +48,7 @@ export default function PrivacyNotice() {
             that service only for the specific delivery and AI flows described below.
           </p>
           <div className="privacy-version">
-            Version {PRIVACY_NOTICE_VERSION} <span aria-hidden="true">·</span> Effective 16 November 2026
+            Version {PRIVACY_NOTICE_VERSION} <span aria-hidden="true">·</span> Effective 21 December 2026
           </div>
         </section>
 
@@ -94,16 +94,19 @@ export default function PrivacyNotice() {
             <article className="privacy-card">
               <h3>Chats &amp; files</h3>
               <p>
-                Prompts, assistant responses, conversation settings and titles, your default model
-                and generation preferences (temperature and maximum output tokens), uploaded files,
-                extracted document text, generated images, and inclusion choices.
+                Prompts, assistant responses, provider-returned reasoning and response metadata,
+                conversation settings and titles, your default model and generation preferences
+                (temperature, maximum output tokens, top-p and fallback), uploaded files,
+                extracted document text, generated images, and inclusion choices. Optional model
+                comparison feedback records the two models and your choice, without the prompts or replies.
               </p>
             </article>
             <article className="privacy-card">
               <h3>Usage &amp; operations</h3>
               <p>
                 Request and token counters, storage totals, generation status, privacy-minimized
-                security events, and bounded session device/network metadata.
+                security events, bounded session device/network metadata, and aggregated per-model
+                request outcomes, token usage and latency without user identifiers.
                 Account email abuse controls also use daily pseudonymous recipient identifiers
                 and attempt counts; this budget contains no email addresses or codes.
               </p>
@@ -134,7 +137,9 @@ export default function PrivacyNotice() {
                   <th scope="row">NVIDIA</th>
                   <td>
                     The selected prompt, relevant chat context, included documents/images, and
-                    image-generation settings are sent only when you request generation.
+                    image-generation settings are sent only when you request generation. Model comparison
+                    sends the prompt to both chosen models. Opt-in fallback can retry an eligible request
+                    on a compatible NVIDIA model. The scheduled catalog probe uses synthetic requests.
                   </td>
                   <td>Provider retention, training, region, DPA, and production entitlement remain unconfirmed.</td>
                 </tr>
@@ -188,6 +193,8 @@ export default function PrivacyNotice() {
                 <tr><th scope="row">Archived chats</th><td>Your choice: keep until deletion, or remove after 30, 90, 180, or 365 inactive days.</td></tr>
                 <tr><th scope="row">Unattached uploads</th><td>30 days.</td></tr>
                 <tr><th scope="row">User-linked AI usage</th><td>90 days; global aggregate usage is retained 400 days.</td></tr>
+                <tr><th scope="row">Model comparison feedback</th><td>Until account deletion; available in the account export.</td></tr>
+                <tr><th scope="row">Model availability events and aggregate metrics</th><td>180 days for availability events; 400 days for aggregate metrics.</td></tr>
                 <tr><th scope="row">Generation job metadata</th><td>7 days after completion.</td></tr>
                 <tr><th scope="row">Login sessions</th><td>14-day sliding cookie lifetime, capped at 30 days from sign-in.</td></tr>
                 <tr><th scope="row">Invite / privileged audit</th><td>90 days for invitation audit; 365 days for privileged admin audit.</td></tr>
