@@ -122,7 +122,7 @@ class FrontendSbomTests(unittest.TestCase):
 
     def test_committed_lock_has_complete_exact_inventory(self) -> None:
         packages, _ = sbom.parse_lock(ROOT / "frontend/package-lock.json")
-        self.assertEqual(len(packages), 276)
+        self.assertEqual(len(packages), 278)
         self.assertTrue(all(len(package.digest) == 128 for package in packages))
         self.assertEqual(
             {package.license for package in packages}, sbom.ALLOWED_LICENSES,
