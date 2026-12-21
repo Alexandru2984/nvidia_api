@@ -28,8 +28,10 @@ def _limits(kind):
     raise ValueError('unknown AI usage kind')
 
 
-def reserve_ai_request(user, kind, prompt_characters=0, token_reservation=0, day=None):
-    """Atomically reserve one provider call.
+def reserve_ai_request(
+    user, kind, prompt_characters=0, token_reservation=0, day=None, *, count=1,
+):
+    """Atomically reserve one or more provider calls.
 
     Returns ``None`` when allowed, otherwise a stable reason string. Provider
     counters are locked before user counters so concurrent workers cannot
@@ -38,10 +40,11 @@ def reserve_ai_request(user, kind, prompt_characters=0, token_reservation=0, day
     if not settings.AI_GENERATION_ENABLED:
         return 'disabled'
 
+    count = max(1, int(count))
     field, user_limit, global_limit = _limits(kind)
     day = day or timezone.localdate()
-    prompt_characters = max(0, int(prompt_characters))
-    token_reservation = max(0, int(token_reservation)) if kind == 'chat' else 0
+    prompt_characters = max(0, int(prompt_characters)) * count
+    token_reservation = (max(0, int(token_reservation)) * count) if kind == 'chat' else 0
     User = get_user_model()
 
     with transaction.atomic():
@@ -49,9 +52,9 @@ def reserve_ai_request(user, kind, prompt_characters=0, token_reservation=0, day
         User.objects.select_for_update().only('pk').get(pk=user.pk)
         user_usage, _ = DailyAIUsage.objects.select_for_update().get_or_create(user=user, day=day)
 
-        if getattr(global_usage, field) >= global_limit:
+        if getattr(global_usage, field) + count > global_limit:
             return 'global_daily_limit'
-        if getattr(user_usage, field) >= user_limit:
+        if getattr(user_usage, field) + count > user_limit:
             return 'user_daily_limit'
         if token_reservation:
             global_tokens = (
@@ -69,12 +72,12 @@ def reserve_ai_request(user, kind, prompt_characters=0, token_reservation=0, day
             if user_tokens + token_reservation > settings.AI_USER_DAILY_TOKEN_LIMIT:
                 return 'user_daily_token_limit'
 
-        setattr(global_usage, field, getattr(global_usage, field) + 1)
+        setattr(global_usage, field, getattr(global_usage, field) + count)
         global_usage.prompt_characters += prompt_characters
         global_usage.reserved_tokens += token_reservation
         global_usage.save(update_fields=[field, 'prompt_characters', 'reserved_tokens'])
 
-        setattr(user_usage, field, getattr(user_usage, field) + 1)
+        setattr(user_usage, field, getattr(user_usage, field) + count)
         user_usage.prompt_characters += prompt_characters
         user_usage.reserved_tokens += token_reservation
         user_usage.save(update_fields=[field, 'prompt_characters', 'reserved_tokens'])

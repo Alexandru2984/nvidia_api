@@ -456,7 +456,7 @@ class TestProbeCommand:
         dead_id = sorted(MODEL_IDS)[0]
 
         def fake_post(url, json=None, **kwargs):
-            return healthy_probe_response(404 if json['model'] == dead_id else 200)
+            return healthy_probe_response(410 if json['model'] == dead_id else 200)
 
         m_post.side_effect = fake_post
         call_command('probe_models')
@@ -614,13 +614,15 @@ class TestProbeCommand:
         (401, 'authorization_error'),
         (402, 'entitlement_error'),
         (403, 'authorization_error'),
-        (404, 'retired'),
+        (404, 'not_found'),
         (408, 'provider_error'),
         (410, 'retired'),
         (422, 'rejected'),
         (425, 'provider_error'),
         (429, 'throttled'),
         (500, 'provider_error'),
+        (503, 'overloaded'),
+        (504, 'timeout'),
     ])
     @mock.patch('chat.management.commands.probe_models.requests.post')
     def test_probe_classifies_only_model_contract_errors_as_definitive(

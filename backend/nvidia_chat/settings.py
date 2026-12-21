@@ -456,6 +456,9 @@ AI_USER_USAGE_RETENTION_DAYS = _nonnegative_int_env(
 AI_GLOBAL_USAGE_RETENTION_DAYS = _nonnegative_int_env(
     'AI_GLOBAL_USAGE_RETENTION_DAYS', 400,
 )
+MODEL_AVAILABILITY_EVENT_RETENTION_DAYS = _nonnegative_int_env(
+    'MODEL_AVAILABILITY_EVENT_RETENTION_DAYS', 180,
+)
 AI_USAGE_RETENTION_DELETE_BATCH_SIZE = _nonnegative_int_env(
     'AI_USAGE_RETENTION_DELETE_BATCH_SIZE', 1000,
 )
@@ -630,6 +633,18 @@ NVIDIA_GENAI_STATUS_BASE = _nvidia_endpoint(
     'https://ai.api.nvidia.com/v1/status',
     'ai.api.nvidia.com',
     '/v1/status',
+)
+NVIDIA_MODELS_URL = _nvidia_endpoint(
+    'NVIDIA_MODELS_URL',
+    'https://integrate.api.nvidia.com/v1/models',
+    'integrate.api.nvidia.com',
+    '/v1/models',
+)
+NVIDIA_NVCF_FUNCTIONS_URL = _nvidia_endpoint(
+    'NVIDIA_NVCF_FUNCTIONS_URL',
+    'https://api.nvcf.nvidia.com/v2/nvcf/functions',
+    'api.nvcf.nvidia.com',
+    '/v2/nvcf/functions',
 )
 
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')

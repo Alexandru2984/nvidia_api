@@ -437,6 +437,13 @@ def _stream_empty(*args, **kwargs):
 
 
 class TestNvidiaStreamParser:
+    @pytest.fixture(autouse=True)
+    def isolate_catalog(self):
+        # These parser cases use a synthetic model and must not depend on the
+        # database-backed catalog cache populated by earlier integration tests.
+        with patch('chat.views.get_chat_model_spec', return_value=None):
+            yield
+
     @patch('chat.views.requests.post')
     def test_decodes_byte_sse_and_requests_terminal_usage(self, mock_post):
         response = MagicMock(status_code=200)

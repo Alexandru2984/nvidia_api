@@ -103,6 +103,23 @@ class PrivacyNoticeContractTests(unittest.TestCase):
         for field in ('default_temperature', 'default_max_tokens'):
             self.assertIn(field, self.models)
 
+    def test_dynamic_model_processing_and_disclosure_versions_match(self):
+        backend_version = require_match(
+            self, r'CURRENT_PROVIDER_DISCLOSURE_VERSION\s*=\s*(\d+)',
+            read('backend/chat/provider_disclosure.py'), 'backend disclosure version',
+        ).group(1)
+        frontend_version = require_match(
+            self, r'PROVIDER_DISCLOSURE_VERSION\s*=\s*(\d+)',
+            self.disclosure, 'frontend disclosure version',
+        ).group(1)
+        self.assertEqual(backend_version, frontend_version)
+        for claim in ('reasoning', 'comparison feedback', 'fallback'):
+            self.assertIn(claim, self.notice.lower())
+            self.assertIn(claim, self.register.lower())
+        self.assertIn('Model comparison sends the prompt to both selected NVIDIA models', self.disclosure)
+        self.assertEqual(self.setting_default('MODEL_AVAILABILITY_EVENT_RETENTION_DAYS'), 180)
+        self.assertIn('180 days for availability events; 400 days for aggregate metrics.', self.notice)
+
     def test_retention_claims_match_backend_defaults(self):
         expected = {
             'ATTACHMENT_TTL_DAYS': (30, 'Unattached uploads', '30 days'),

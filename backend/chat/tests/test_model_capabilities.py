@@ -18,9 +18,9 @@ pytestmark = pytest.mark.django_db
 PNG = bytes.fromhex(
     '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489'
 )
-VISION_MODEL = 'meta/llama-3.2-11b-vision-instruct'
+VISION_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b'
 SAFETY_MODEL = 'nvidia/llama-3.1-nemotron-safety-guard-8b-v3'
-ASSISTANT_MODEL = 'nvidia/nemotron-3-super-120b-a12b'
+ASSISTANT_MODEL = 'nvidia/nemotron-3.5-bolt-e4b'
 
 
 def _image(name='image.png'):

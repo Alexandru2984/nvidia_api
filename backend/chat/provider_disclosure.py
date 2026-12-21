@@ -3,7 +3,7 @@
 from .models import ProviderDisclosureAcceptance
 
 
-CURRENT_PROVIDER_DISCLOSURE_VERSION = 1
+CURRENT_PROVIDER_DISCLOSURE_VERSION = 2
 
 
 def provider_disclosure_state(user):

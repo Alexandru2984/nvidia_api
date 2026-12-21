@@ -2,51 +2,83 @@
 
 `manage.py probe_models` (systemd timer, twice weekly) probes every catalog model
 against the live NVIDIA API and writes the result here as JSON. `/api/models/`
-subtracts the unavailable set so dead models never reach the picker, without a deploy.
+and the PostgreSQL model registry combine this signed operational snapshot with
+administrative lifecycle approval without weakening isolation.
 
 The production file is owned by the isolated probe identity and signed with an
-Ed25519 key unavailable to the web worker: the catalog says what we *support*,
+Ed25519 key unavailable to the web worker: the catalog says what we *approve*,
 this file says what NVIDIA currently *serves*.
 """
 import base64
 import binascii
+import grp
 import json
 import logging
 import os
-import grp
 import pwd
 import stat
 import tempfile
 from datetime import timedelta
 from pathlib import Path
 
-from django.conf import settings
-from django.utils import timezone
-from django.utils.dateparse import parse_datetime
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from django.conf import settings
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from .json_boundary import StrictJSONError, strict_json_loads
+from .providers import is_valid_model_id
 
 MAX_STATUS_FILE_BYTES = 512 * 1024
 MAX_PROBE_LATENCY_MS = 120_000
 MAX_INCONCLUSIVE_STREAK = 100
+MAX_DISCOVERED_ENTRIES = 100
+CURRENT_SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2})
+
 ALLOWED_OUTCOMES = {
-    'available', 'retired', 'rejected', 'throttled', 'provider_error',
+    'available', 'retired', 'rejected', 'throttled', 'overloaded', 'provider_error',
     'authorization_error', 'entitlement_error', 'timeout', 'network_error',
-    'protocol_error',
+    'protocol_error', 'not_found',
 }
 TRANSIENT_OUTCOMES = frozenset({
-    'throttled', 'provider_error', 'authorization_error',
-    'entitlement_error', 'timeout', 'network_error', 'protocol_error',
+    'throttled', 'overloaded', 'provider_error', 'authorization_error',
+    'entitlement_error', 'timeout', 'network_error', 'protocol_error', 'not_found',
 })
 MAX_CLOCK_SKEW = timedelta(minutes=5)
 SIGNATURE_BYTES = 64
 security_log = logging.getLogger('security')
+
+
+def _known_chat_model_ids():
+    from .models_catalog import MODEL_IDS
+    ids = set(MODEL_IDS)
+    try:
+        from django.apps import apps
+        if apps.ready and apps.is_installed('chat'):
+            from .model_registry import active_chat_model_ids
+            ids |= active_chat_model_ids()
+    except Exception:
+        pass
+    return ids
+
+
+def _known_image_model_ids():
+    from .models_catalog import IMAGE_GEN_MODEL_IDS
+    ids = set(IMAGE_GEN_MODEL_IDS)
+    try:
+        from django.apps import apps
+        if apps.ready and apps.is_installed('chat'):
+            from .model_registry import active_image_model_ids
+            ids |= active_image_model_ids()
+    except Exception:
+        pass
+    return ids
 
 
 def _status_file() -> Path:
@@ -58,9 +90,11 @@ def _status_file() -> Path:
 
 
 def _fail_closed_status(state='invalid', checked_at=None) -> dict:
-    from .models_catalog import MODEL_IDS
+    chat_ids = _known_chat_model_ids()
+    image_ids = _known_image_model_ids()
     result = {
-        'unavailable': sorted(MODEL_IDS),
+        'unavailable': sorted(chat_ids),
+        'image_unavailable': sorted(image_ids),
         'state': state,
         'inconclusive_models': 0,
         'unverified_models': 0,
@@ -213,6 +247,86 @@ def _read_status_file(path):
     return strict_json_loads(raw), _file_marker(info)
 
 
+def _validate_probe_results(raw_results, allowed_ids):
+    results = {}
+    if not isinstance(raw_results, dict):
+        return results
+    for model_id, result in raw_results.items():
+        if model_id not in allowed_ids or not isinstance(result, dict):
+            continue
+        outcome = result.get('outcome')
+        latency_ms = result.get('latency_ms')
+        attempts = result.get('attempts', 1)
+        inconclusive_streak = result.get('inconclusive_streak')
+        if outcome not in ALLOWED_OUTCOMES:
+            continue
+        if not isinstance(latency_ms, int) or isinstance(latency_ms, bool):
+            continue
+        if not 0 <= latency_ms <= MAX_PROBE_LATENCY_MS:
+            continue
+        if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts not in (1, 2):
+            continue
+        if inconclusive_streak is None:
+            inconclusive_streak = 1 if outcome in TRANSIENT_OUTCOMES else 0
+        if (
+            not isinstance(inconclusive_streak, int)
+            or isinstance(inconclusive_streak, bool)
+            or not 0 <= inconclusive_streak <= MAX_INCONCLUSIVE_STREAK
+        ):
+            continue
+        if outcome in TRANSIENT_OUTCOMES:
+            if inconclusive_streak < 1:
+                continue
+        elif inconclusive_streak != 0:
+            continue
+        cleaned_item = {
+            'outcome': outcome,
+            'latency_ms': latency_ms,
+            'attempts': attempts,
+            'inconclusive_streak': inconclusive_streak,
+        }
+        http_status = result.get('http_status')
+        if (
+            isinstance(http_status, int)
+            and not isinstance(http_status, bool)
+            and 100 <= http_status <= 599
+        ):
+            cleaned_item['http_status'] = http_status
+        eol_at = result.get('eol_at')
+        if isinstance(eol_at, str) and len(eol_at) <= 64:
+            parsed_eol = parse_datetime(eol_at)
+            if parsed_eol is not None and timezone.is_aware(parsed_eol):
+                cleaned_item['eol_at'] = eol_at
+        results[model_id] = cleaned_item
+    return results
+
+
+def _validate_discovered(raw_discovered):
+    if not isinstance(raw_discovered, list):
+        return []
+    cleaned = []
+    seen = set()
+    for item in raw_discovered:
+        if len(cleaned) >= MAX_DISCOVERED_ENTRIES:
+            break
+        if isinstance(item, str):
+            mid = item
+            modality = 'chat'
+        elif isinstance(item, dict):
+            mid = item.get('id')
+            modality = item.get('modality') or 'chat'
+        else:
+            continue
+        if not is_valid_model_id(mid) or modality not in {'chat', 'image_generation'}:
+            continue
+        key = (mid, modality)
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append({'id': mid, 'modality': modality})
+    return cleaned
+
+
 def _runtime_status(value, *, path_key, marker, now=None):
     """Apply time-sensitive trust rules to a schema-validated status."""
     if value.get('state') == 'invalid':
@@ -233,17 +347,16 @@ def _runtime_status(value, *, path_key, marker, now=None):
         return _fail_closed_status('stale', checked_at)
 
     _cache['reported_problem'] = None
-    from .models_catalog import MODEL_IDS
-
+    chat_ids = _known_chat_model_ids()
     results = value.get('results', {})
-    unverified = MODEL_IDS - set(results)
+    unverified = chat_ids - set(results)
     inconclusive = sum(
         result.get('outcome') in TRANSIENT_OUTCOMES
         for result in results.values()
         if isinstance(result, dict)
     )
     runtime = dict(value)
-    runtime['unavailable'] = sorted(set(value['unavailable']) | unverified)
+    runtime['unavailable'] = sorted((set(value['unavailable']) & chat_ids) | unverified)
     runtime['state'] = 'degraded' if inconclusive or unverified else 'verified'
     runtime['inconclusive_models'] = inconclusive
     runtime['unverified_models'] = len(unverified)
@@ -255,7 +368,19 @@ def _validated_status(value) -> dict:
     if not isinstance(value, dict) or not isinstance(value.get('unavailable'), list):
         security_log.error('event=model_status_invalid reason=schema')
         return _fail_closed_status()
-    from .models_catalog import MODEL_IDS
+
+    schema_version = value.get('schema_version')
+    if schema_version is not None:
+        if (
+            not isinstance(schema_version, int)
+            or isinstance(schema_version, bool)
+            or schema_version not in SUPPORTED_SCHEMA_VERSIONS
+        ):
+            security_log.error('event=model_status_invalid reason=schema_version')
+            return _fail_closed_status()
+
+    chat_ids = _known_chat_model_ids()
+    image_ids = _known_image_model_ids()
 
     checked_at = value.get('checked_at')
     parsed_checked_at = parse_datetime(checked_at) if isinstance(checked_at, str) else None
@@ -271,52 +396,31 @@ def _validated_status(value) -> dict:
     raw_unavailable = value.get('unavailable')
     unavailable = sorted({
         model_id for model_id in raw_unavailable
-        if isinstance(model_id, str) and model_id in MODEL_IDS
+        if isinstance(model_id, str) and model_id in chat_ids
     }) if isinstance(raw_unavailable, list) else []
 
-    results = {}
-    raw_results = value.get('results')
-    if isinstance(raw_results, dict):
-        for model_id, result in raw_results.items():
-            if model_id not in MODEL_IDS or not isinstance(result, dict):
-                continue
-            outcome = result.get('outcome')
-            latency_ms = result.get('latency_ms')
-            attempts = result.get('attempts', 1)
-            inconclusive_streak = result.get('inconclusive_streak')
-            if outcome not in ALLOWED_OUTCOMES:
-                continue
-            if not isinstance(latency_ms, int) or isinstance(latency_ms, bool):
-                continue
-            if not 0 <= latency_ms <= MAX_PROBE_LATENCY_MS:
-                continue
-            if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts not in (1, 2):
-                continue
-            if inconclusive_streak is None:
-                # Backward-compatible migration for runtime files written before
-                # the bounded failure streak became part of the private schema.
-                inconclusive_streak = 1 if outcome in TRANSIENT_OUTCOMES else 0
-            if (
-                not isinstance(inconclusive_streak, int)
-                or isinstance(inconclusive_streak, bool)
-                or not 0 <= inconclusive_streak <= MAX_INCONCLUSIVE_STREAK
-            ):
-                continue
-            if outcome in TRANSIENT_OUTCOMES:
-                if inconclusive_streak < 1:
-                    continue
-            elif inconclusive_streak != 0:
-                continue
-            results[model_id] = {
-                'outcome': outcome,
-                'latency_ms': latency_ms,
-                'attempts': attempts,
-                'inconclusive_streak': inconclusive_streak,
-            }
-
+    results = _validate_probe_results(value.get('results'), chat_ids)
     cleaned = {'unavailable': unavailable, 'checked_at': checked_at}
+    if schema_version is not None:
+        cleaned['schema_version'] = schema_version
     if results:
         cleaned['results'] = results
+
+    raw_image_unavailable = value.get('image_unavailable')
+    if isinstance(raw_image_unavailable, list):
+        cleaned['image_unavailable'] = sorted({
+            model_id for model_id in raw_image_unavailable
+            if isinstance(model_id, str) and model_id in image_ids
+        })
+
+    image_results = _validate_probe_results(value.get('image_results'), image_ids)
+    if image_results:
+        cleaned['image_results'] = image_results
+
+    discovered = _validate_discovered(value.get('discovered'))
+    if discovered:
+        cleaned['discovered'] = discovered
+
     return cleaned
 
 
@@ -331,12 +435,13 @@ def get_status() -> dict:
             _report_problem_once(path_key, None, 'missing')
             return _fail_closed_status('missing')
         _cache['reported_problem'] = None
-        from .models_catalog import MODEL_IDS
+        chat_ids = _known_chat_model_ids()
         return {
             'unavailable': [],
+            'image_unavailable': [],
             'state': 'unverified',
             'inconclusive_models': 0,
-            'unverified_models': len(MODEL_IDS),
+            'unverified_models': len(chat_ids),
         }
     except OSError:
         _report_problem_once(path_key, None, 'unreadable')
@@ -396,10 +501,31 @@ def unavailable_model_ids(runtime_status=None) -> set:
     return set((runtime_status or get_status()).get('unavailable', []))
 
 
-def write_status(unavailable, checked_at, results=None):
+def unavailable_image_model_ids(runtime_status=None) -> set:
+    return set((runtime_status or get_status()).get('image_unavailable', []))
+
+
+def write_status(
+    unavailable,
+    checked_at,
+    results=None,
+    *,
+    image_unavailable=None,
+    image_results=None,
+    discovered=None,
+    schema_version=None,
+):
     payload = {'checked_at': checked_at, 'unavailable': sorted(unavailable)}
+    if schema_version is not None:
+        payload['schema_version'] = schema_version
     if results:
         payload['results'] = results
+    if image_unavailable is not None:
+        payload['image_unavailable'] = sorted(image_unavailable)
+    if image_results:
+        payload['image_results'] = image_results
+    if discovered:
+        payload['discovered'] = discovered
     payload = _validated_status(payload)
     private_key_path = getattr(settings, 'MODEL_STATUS_PRIVATE_KEY_FILE', '')
     if private_key_path:

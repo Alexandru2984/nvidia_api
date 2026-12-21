@@ -121,7 +121,7 @@ async function mockAPI(
         username: signedIn ? 'alice' : null,
         registration_mode: registrationMode,
         ...(signedIn ? { provider_disclosure: {
-          required_version: 1,
+          required_version: 2,
           accepted: disclosureAccepted,
           accepted_at: disclosureAccepted ? '2026-10-05T10:00:00Z' : null,
         } } : {}),
@@ -236,7 +236,8 @@ test('public privacy center is responsive and performs no API bootstrap', async 
     await expect(page.getByRole('heading', { name: 'Important governance gaps' })).toBeVisible()
     await expect(page.getByRole('heading', { name: 'Retention in the application' })).toBeVisible()
     await expect(page.getByRole('rowheader', { name: 'Account email abuse counters' })).toBeVisible()
-    await expect(page.getByText(/Effective 16 November 2026/)).toBeVisible()
+    await expect(page.getByText(/Effective 21 December 2026/)).toBeVisible()
+    await expect(page.getByRole('rowheader', { name: 'Model comparison feedback' })).toBeVisible()
     await expect(page.getByText('90 days; global aggregate usage is retained 400 days.')).toBeVisible()
     await expect(page.getByText(/No dedicated privacy contact is currently published/)).toBeVisible()
     await expect(page.getByRole('link', { name: 'GitHub security advisory form' })).toHaveAttribute(
@@ -431,6 +432,7 @@ test('provider disclosure gates the first request and remains usable on mobile',
   const dialog = page.getByRole('dialog', { name: 'Before your first AI request' })
   await expect(dialog).toBeVisible()
   await expect(dialog).toContainText('Only documents and images marked as included')
+  await expect(dialog).toContainText('Model comparison sends the prompt to both selected NVIDIA models')
   await expect(dialog.getByRole('link', { name: 'privacy policy' })).toHaveAttribute(
     'href', 'https://www.nvidia.com/en-us/about-nvidia/privacy-policy/',
   )
@@ -465,7 +467,7 @@ test('stale disclosure text cannot accept a newer server version', async ({ page
           error: 'Review how your content is sent to NVIDIA before generating.',
           code: 'provider_disclosure_required',
           provider_disclosure: {
-            required_version: 2, accepted: false, accepted_at: null,
+            required_version: 3, accepted: false, accepted_at: null,
           },
         },
       })

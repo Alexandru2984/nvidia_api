@@ -57,6 +57,9 @@ class PrivateAPIResponseMiddleware:
         response = self.get_response(request)
         if request.path.startswith('/api/'):
             response['Cache-Control'] = 'private, no-store, no-transform'
+            response['X-Robots-Tag'] = 'noindex, nofollow'
+        elif request.path.startswith('/admin/'):
+            response['X-Robots-Tag'] = 'noindex, nofollow'
         return response
 
 

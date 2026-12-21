@@ -1,15 +1,17 @@
-"""Probe every catalog model against the live NVIDIA API and record which ones
-are currently unavailable, so /api/models/ can hide them.
+"""Probe catalog models against the live NVIDIA API and record signed status.
 
 NVIDIA's /v1/models listing is unreliable in both directions (it lists models
-that 404 on invocation and omits ones that work), so the only trustworthy
-check is a real streamed chat/completions call with max_tokens=1 per model.
+that 404 on invocation and omits ones that work), so availability is verified
+with real minimal contract probes while discovery records candidate IDs for
+administrative review.
 
 Scheduled in production by `aichat-model-probe.timer`.
 """
 import concurrent.futures
+import fcntl
 import logging
 import time
+from pathlib import Path
 
 import requests
 from django.conf import settings
@@ -17,12 +19,21 @@ from django.core.management.base import BaseCommand
 from django.utils import timezone
 
 from chat.model_status import (
+    CURRENT_SCHEMA_VERSION,
     MAX_INCONCLUSIVE_STREAK,
     TRANSIENT_OUTCOMES,
+    _status_file,
     get_status,
     write_status,
 )
-from chat.models_catalog import MODEL_IDS
+from chat.models_catalog import (
+    CANDIDATE_CHAT_MODELS,
+    CANDIDATE_IMAGE_GEN_MODELS,
+    IMAGE_GEN_MODELS,
+    MODEL_IDS,
+    RETIRED_HISTORICAL_CHAT_MODELS,
+    RETIRED_IMAGE_GEN_MODELS,
+)
 from chat.nvidia_client import (
     ProviderJSONError,
     ProviderStreamError,
@@ -31,16 +42,21 @@ from chat.nvidia_client import (
     iter_sse_data,
     strict_provider_json_loads,
 )
-
+from chat.providers import (
+    MAX_PROBE_ERROR_BODY_BYTES,
+    get_provider,
+    normalize_http_outcome,
+    parse_stream_delta,
+)
 
 DEFINITIVE_UNAVAILABLE_OUTCOMES = frozenset({'retired', 'rejected'})
 INCONCLUSIVE_HIDE_THRESHOLD = 3
 security_log = logging.getLogger('security')
 
 
-def annotate_inconclusive_streaks(results, previous_status):
+def annotate_inconclusive_streaks(results, previous_status, *, results_key='results'):
     """Bound consecutive transient failures without trusting them forever."""
-    previous_results = previous_status.get('results', {})
+    previous_results = previous_status.get(results_key, {})
     annotated = {}
     for model_id, result in results.items():
         current = dict(result)
@@ -59,9 +75,11 @@ def annotate_inconclusive_streaks(results, previous_status):
     return annotated
 
 
-def resolve_unavailable(results, previous_status):
+def resolve_unavailable(
+    results, previous_status, *, unavailable_key='unavailable',
+):
     """Absorb brief provider failures without trusting a dead endpoint forever."""
-    prior_unavailable = set(previous_status.get('unavailable', []))
+    prior_unavailable = set(previous_status.get(unavailable_key, []))
     prior_trusted = previous_status.get('state') in {'verified', 'degraded'}
     unavailable = set()
     for model_id, result in results.items():
@@ -82,7 +100,7 @@ def resolve_unavailable(results, previous_status):
 
 
 class Command(BaseCommand):
-    help = 'Probe catalog models against the NVIDIA API; write model_status.json with the unavailable set.'
+    help = 'Probe catalog models against the NVIDIA API; write signed model_status.json.'
     # The production runner deliberately has no installed Django applications or
     # database configuration. This command imports only the pure probe/catalog
     # modules and must never widen that credential boundary through app checks.
@@ -90,8 +108,13 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument('--timeout', type=int, default=45, help='Per-request timeout in seconds.')
-        parser.add_argument('--workers', type=int, default=8, help='Concurrent probe requests.')
+        parser.add_argument('--workers', type=int, default=6, help='Concurrent probe requests.')
         parser.add_argument('--dry-run', action='store_true', help='Probe and report, but do not write the status file.')
+        parser.add_argument('--discover', action='store_true', default=None, help='Run provider model discovery.')
+        parser.add_argument('--skip-discovery', action='store_true', help='Skip provider model discovery.')
+        parser.add_argument('--probe-images', action='store_true', default=None, help='Also probe image generation models.')
+        parser.add_argument('--skip-images', action='store_true', help='Skip image generation model probes.')
+        parser.add_argument('--include-retired', action='store_true', help='Re-probe models already marked retired with EOL.')
 
     def _probe(self, model_id, timeout):
         headers = chat_completion_headers(settings.NVIDIA_API_KEY)
@@ -103,6 +126,8 @@ class Command(BaseCommand):
         )
         started = time.monotonic()
         response = None
+        http_status = None
+        eol_at = None
         try:
             response = requests.post(
                 settings.NVIDIA_API_URL,
@@ -112,22 +137,30 @@ class Command(BaseCommand):
                 stream=True,
                 allow_redirects=False,
             )
+            http_status = response.status_code
             latency_ms = min(round((time.monotonic() - started) * 1000), 120_000)
             if response.status_code == 200:
                 outcome = self._stream_outcome(response)
                 latency_ms = min(round((time.monotonic() - started) * 1000), 120_000)
-            elif response.status_code in (404, 410):
-                outcome = 'retired'
-            elif response.status_code in (400, 422):
-                outcome = 'rejected'
-            elif response.status_code == 429:
-                outcome = 'throttled'
-            elif response.status_code in (401, 403):
-                outcome = 'authorization_error'
-            elif response.status_code == 402:
-                outcome = 'entitlement_error'
             else:
-                outcome = 'provider_error'
+                body_text = ''
+                try:
+                    raw = b''
+                    for chunk in response.iter_content(chunk_size=1024):
+                        if isinstance(chunk, str):
+                            chunk = chunk.encode('utf-8')
+                        raw += chunk
+                        if len(raw) >= MAX_PROBE_ERROR_BODY_BYTES:
+                            break
+                    body_text = raw[:MAX_PROBE_ERROR_BODY_BYTES].decode('utf-8', errors='replace')
+                except Exception:
+                    body_text = ''
+                outcome, meta = normalize_http_outcome(
+                    response.status_code,
+                    body_text=body_text,
+                    headers=response.headers,
+                )
+                eol_at = meta.get('eol_at')
         except requests.Timeout:
             latency_ms = min(round((time.monotonic() - started) * 1000), 120_000)
             outcome = 'timeout'
@@ -137,7 +170,12 @@ class Command(BaseCommand):
         finally:
             if response is not None:
                 response.close()
-        return model_id, {'outcome': outcome, 'latency_ms': latency_ms, 'attempts': 1}
+        result = {'outcome': outcome, 'latency_ms': latency_ms, 'attempts': 1}
+        if http_status is not None:
+            result['http_status'] = http_status
+        if eol_at:
+            result['eol_at'] = eol_at
+        return model_id, result
 
     @staticmethod
     def _stream_outcome(response):
@@ -167,13 +205,7 @@ class Command(BaseCommand):
                     for choice in choices:
                         if not isinstance(choice, dict):
                             return 'protocol_error'
-                        delta = choice.get('delta')
-                        if delta is not None and not isinstance(delta, dict):
-                            return 'protocol_error'
-                        if isinstance(delta, dict):
-                            content = delta.get('content')
-                            if content is not None and not isinstance(content, str):
-                                return 'protocol_error'
+                        parse_stream_delta(choice.get('delta'))
                     saw_event = True
                 if 'usage' in event:
                     if not isinstance(event['usage'], dict):
@@ -183,28 +215,154 @@ class Command(BaseCommand):
             return 'protocol_error'
         return 'available' if saw_event and saw_usage and saw_done else 'protocol_error'
 
+    def _acquire_lock(self, dry):
+        if dry:
+            return None
+        status_path = _status_file()
+        status_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_path = status_path.parent / '.probe.lock'
+        handle = open(lock_path, 'a+', encoding='utf-8')
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            raise RuntimeError('Another model probe run is already in progress.') from None
+        return handle
+
+    def _discover_candidates(self, timeout):
+        provider = get_provider('nvidia')
+        models_url = getattr(settings, 'NVIDIA_MODELS_URL', '')
+        nvcf_url = getattr(settings, 'NVIDIA_NVCF_FUNCTIONS_URL', '')
+        discovered_raw = provider.discover_models(
+            settings.NVIDIA_API_KEY,
+            models_url=models_url,
+            nvcf_url=nvcf_url,
+            timeout=min(timeout, 25),
+        )
+        known_ids = (
+            set(MODEL_IDS)
+            | {m['id'] for m in CANDIDATE_CHAT_MODELS}
+            | {m['id'] for m in RETIRED_HISTORICAL_CHAT_MODELS}
+            | {m['id'] for m in IMAGE_GEN_MODELS}
+            | {m['id'] for m in CANDIDATE_IMAGE_GEN_MODELS}
+            | {m['id'] for m in RETIRED_IMAGE_GEN_MODELS}
+        )
+        candidates = []
+        for mid in discovered_raw.get('chat_ids', []):
+            if mid not in known_ids:
+                candidates.append({'id': mid, 'modality': 'chat'})
+        return candidates
+
     def handle(self, *args, **opts):
         timeout = max(1, min(opts['timeout'], 120))
         workers = max(1, min(opts['workers'], 16))
         dry = opts['dry_run']
+        include_retired = bool(opts.get('include_retired'))
+
+        if opts.get('skip_discovery'):
+            do_discovery = False
+        elif opts.get('discover'):
+            do_discovery = True
+        else:
+            do_discovery = bool(getattr(settings, 'MODEL_PROBE_DISCOVERY_ENABLED', False))
+
+        if opts.get('skip_images'):
+            do_images = False
+        elif opts.get('probe_images'):
+            do_images = True
+        else:
+            do_images = bool(getattr(settings, 'MODEL_PROBE_IMAGES_ENABLED', False))
+
+        backoff = max(0.0, min(float(getattr(settings, 'MODEL_PROBE_RETRY_BACKOFF_SECONDS', 0.0)), 10.0))
+
+        lock_handle = self._acquire_lock(dry)
+        try:
+            self._run_probe(
+                timeout=timeout,
+                workers=workers,
+                dry=dry,
+                include_retired=include_retired,
+                do_discovery=do_discovery,
+                do_images=do_images,
+                backoff=backoff,
+            )
+        finally:
+            if lock_handle is not None:
+                try:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_handle.close()
+
+    def _run_probe(
+        self, *, timeout, workers, dry, include_retired, do_discovery, do_images, backoff,
+    ):
         ids = sorted(MODEL_IDS)
         previous_status = get_status()
-        results = {}
-        with concurrent.futures.ThreadPoolExecutor(workers) as ex:
-            for mid, outcome in ex.map(lambda m: self._probe(m, timeout), ids):
-                results[mid] = outcome
+        prior_results = previous_status.get('results', {}) if isinstance(previous_status, dict) else {}
+        prior_trusted = previous_status.get('state') in {'verified', 'degraded'}
 
-        # Retry every incomplete/failed contract once — serverless NIMs can
-        # cold-start slowly, and one flaky stream must not hide a working model.
-        flaky = [m for m, result in results.items() if result['outcome'] != 'available']
+        results = {}
+        to_probe = []
+        for mid in ids:
+            prev = prior_results.get(mid)
+            if (
+                not include_retired
+                and prior_trusted
+                and isinstance(prev, dict)
+                and prev.get('outcome') == 'retired'
+                and prev.get('eol_at')
+            ):
+                # Avoid repeatedly probing models already retired with explicit EOL.
+                results[mid] = dict(prev)
+            else:
+                to_probe.append(mid)
+
+        if to_probe:
+            with concurrent.futures.ThreadPoolExecutor(min(workers, len(to_probe))) as ex:
+                for mid, outcome in ex.map(lambda m: self._probe(m, timeout), to_probe):
+                    results[mid] = outcome
+
+        # Retry incomplete/failed models once — serverless NIMs cold-start slowly.
+        # Skip retry on explicit authorization/entitlement failures or skipped EOL rows.
+        flaky = [
+            m for m in to_probe
+            if results[m]['outcome'] not in {'available', 'authorization_error', 'entitlement_error'}
+        ]
         if flaky:
+            if backoff > 0:
+                time.sleep(backoff)
             with concurrent.futures.ThreadPoolExecutor(min(workers, len(flaky))) as ex:
                 for mid, outcome in ex.map(lambda m: self._probe(m, timeout), flaky):
                     outcome['attempts'] = 2
                     results[mid] = outcome
 
-        results = annotate_inconclusive_streaks(results, previous_status)
-        unavailable = resolve_unavailable(results, previous_status)
+        results = annotate_inconclusive_streaks(results, previous_status, results_key='results')
+        unavailable = resolve_unavailable(results, previous_status, unavailable_key='unavailable')
+
+        image_results = None
+        image_unavailable = None
+        if do_images and IMAGE_GEN_MODELS:
+            provider = get_provider('nvidia')
+            genai_base = getattr(settings, 'NVIDIA_GENAI_BASE', 'https://ai.api.nvidia.com/v1/genai')
+            status_base = getattr(settings, 'NVIDIA_GENAI_STATUS_BASE', 'https://ai.api.nvidia.com/v1/status')
+            raw_image_results = {}
+            for spec in IMAGE_GEN_MODELS:
+                raw_image_results[spec['id']] = provider.probe_image_model(
+                    settings.NVIDIA_API_KEY,
+                    spec,
+                    genai_base=genai_base,
+                    status_base=status_base,
+                    timeout=min(timeout, 35),
+                )
+            image_results = annotate_inconclusive_streaks(
+                raw_image_results, previous_status, results_key='image_results',
+            )
+            image_unavailable = resolve_unavailable(
+                image_results, previous_status, unavailable_key='image_unavailable',
+            )
+
+        discovered = self._discover_candidates(timeout) if do_discovery else None
+
         inconclusive = sorted(
             model_id for model_id, result in results.items()
             if result['outcome'] in TRANSIENT_OUTCOMES
@@ -222,11 +380,27 @@ class Command(BaseCommand):
         )
         if persistently_inconclusive:
             summary += f' {persistently_inconclusive} exceeded the failure threshold.'
+        if image_results is not None:
+            img_ok = len(IMAGE_GEN_MODELS) - len(image_unavailable or [])
+            summary += f' Images: {img_ok}/{len(IMAGE_GEN_MODELS)} available.'
+        if discovered:
+            summary += f' Discovered {len(discovered)} uncataloged provider model(s).'
 
         if dry:
             self.stdout.write(f'[dry-run] {summary}')
             return
-        write_status(unavailable, timezone.now().isoformat(), results=results)
+
+        write_status(
+            unavailable,
+            timezone.now().isoformat(),
+            results=results,
+            image_unavailable=image_unavailable,
+            image_results=image_results,
+            discovered=discovered,
+            schema_version=CURRENT_SCHEMA_VERSION,
+        )
+
+        # Emit privacy-safe operational events for the existing security monitor.
         if inconclusive:
             authorization_failures = sum(
                 result['outcome'] in {'authorization_error', 'entitlement_error'}
@@ -241,4 +415,40 @@ class Command(BaseCommand):
                     'event=model_probe_authorization_failed count=%s',
                     authorization_failures,
                 )
+
+        prior_unavailable = set(previous_status.get('unavailable', [])) if prior_trusted else set()
+        current_unavailable = set(unavailable)
+        if prior_trusted:
+            new_outages = sorted(current_unavailable - prior_unavailable)
+            recoveries = sorted(prior_unavailable - current_unavailable)
+            if new_outages:
+                security_log.warning('event=model_probe_outage count=%s', len(new_outages))
+            if recoveries:
+                security_log.info('event=model_probe_recovery count=%s', len(recoveries))
+
+        new_eols = [
+            mid for mid, res in results.items()
+            if res.get('outcome') == 'retired'
+            and (not isinstance(prior_results.get(mid), dict) or prior_results[mid].get('outcome') != 'retired')
+        ]
+        if new_eols:
+            security_log.warning('event=model_probe_eol count=%s', len(new_eols))
+
+        if discovered:
+            prior_discovered = {
+                item['id'] if isinstance(item, dict) else item
+                for item in (previous_status.get('discovered') or [])
+            }
+            freshly_discovered = [d for d in discovered if d['id'] not in prior_discovered]
+            if freshly_discovered:
+                security_log.info('event=model_probe_discovered count=%s', len(freshly_discovered))
+
+        if image_unavailable is not None and prior_trusted:
+            prior_img_down = set(previous_status.get('image_unavailable') or [])
+            if set(image_unavailable) != prior_img_down:
+                security_log.warning(
+                    'event=model_probe_image_changed unavailable=%s',
+                    len(image_unavailable),
+                )
+
         self.stdout.write(self.style.SUCCESS(summary))
