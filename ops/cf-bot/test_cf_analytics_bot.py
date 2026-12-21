@@ -5,6 +5,7 @@ import logging
 import re
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -201,6 +202,36 @@ class SecurityTests(unittest.TestCase):
         self.assertNotIn(telegram_token, rendered)
         self.assertNotIn(bearer_token, rendered)
         self.assertIn("REDACTED", rendered)
+
+
+class ReportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_daily_report_renders_charts_and_pdf(self):
+        sent = []
+
+        async def send_document(*, chat_id, document, caption):
+            sent.append((chat_id, document.read(), caption))
+
+        now = datetime.now(timezone.utc)
+        client = SimpleNamespace(
+            traffic=lambda: ([now - timedelta(hours=1), now], [3, 5]),
+            grouped_metric=lambda _metric: (["first", "second"], [3, 5]),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            settings = SimpleNamespace(runtime_dir=Path(directory), allowed_chat_id=123)
+            context = SimpleNamespace(
+                application=SimpleNamespace(bot_data={
+                    "cloudflare": client,
+                    "settings": settings,
+                    "plot_lock": asyncio.Lock(),
+                }),
+                bot=SimpleNamespace(send_document=send_document),
+            )
+            await bot.send_daily_report(context)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][0], 123)
+            self.assertTrue(sent[0][1].startswith(b"%PDF-"))
+            self.assertIn(b"%%EOF", sent[0][1])
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
 
 if __name__ == "__main__":
