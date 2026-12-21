@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,7 +31,15 @@ class CiRequirementsLockTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             changed = Path(directory) / "ci.lock"
             content = CI_LOCK.read_text(encoding="utf-8")
-            changed.write_text(content.replace("e8667a09", "f8667a09", 1), encoding="utf-8")
+            mutated, count = re.subn(
+                r"^(asgiref==[^ ]+ --hash=sha256:)([0-9a-f])",
+                lambda match: match.group(1) + ("1" if match.group(2) == "0" else "0"),
+                content,
+                count=1,
+                flags=re.MULTILINE,
+            )
+            self.assertEqual(count, 1)
+            changed.write_text(mutated, encoding="utf-8")
             with self.assertRaises(checker.CiLockError):
                 checker.check(REQUIREMENTS, DEVELOPMENT, RUNTIME_LOCK, changed)
 
@@ -59,7 +68,10 @@ class CiRequirementsLockTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             changed = Path(directory) / "ci.lock"
             content = CI_LOCK.read_text(encoding="utf-8")
-            changed.write_text(content.replace("pytest==9.1.1", "pytest==9.1.0"), encoding="utf-8")
+            mutated, count = re.subn(r"^pytest==[^ ]+ ", "pytest==0.0.0 ", content, count=1, flags=re.MULTILINE)
+            self.assertEqual(count, 1)
+            self.assertNotEqual(mutated, content)
+            changed.write_text(mutated, encoding="utf-8")
             with self.assertRaises(checker.CiLockError):
                 checker.check(REQUIREMENTS, DEVELOPMENT, RUNTIME_LOCK, changed)
 
@@ -72,10 +84,10 @@ class CiRequirementsLockTests(unittest.TestCase):
             content = AUDIT_LOCK.read_text(encoding="utf-8")
 
             changed = root / "changed.lock"
-            changed.write_text(
-                content.replace("pip_audit==2.10.1", "pip_audit==2.10.0"),
-                encoding="utf-8",
-            )
+            mutated, count = re.subn(r"^pip_audit==[^ ]+ ", "pip_audit==0.0.0 ", content, count=1, flags=re.MULTILINE)
+            self.assertEqual(count, 1)
+            self.assertNotEqual(mutated, content)
+            changed.write_text(mutated, encoding="utf-8")
             with self.assertRaises(checker.CiLockError):
                 checker.check_audit_lock(changed)
 
