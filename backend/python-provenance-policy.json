@@ -50,7 +50,12 @@
     },
     "psycopg2-binary": null,
     "pycparser": null,
-    "pyotp": null,
+    "pyotp": {
+      "environment": "release",
+      "kind": "GitHub",
+      "repository": "pyauth/pyotp",
+      "workflow": "release.yml"
+    },
     "pypdf": {
       "environment": "pypi",
       "kind": "GitHub",

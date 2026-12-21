@@ -56,8 +56,8 @@ class PythonProvenanceTests(unittest.TestCase):
         policy = provenance.parse_policy(POLICY, wheels)
         self.assertEqual(len(wheels), 24)
         self.assertEqual(len(policy), 24)
-        self.assertEqual(sum(value is not None for value in policy.values()), 12)
-        self.assertEqual(sum(value is None for value in policy.values()), 12)
+        self.assertEqual(sum(value is not None for value in policy.values()), 13)
+        self.assertEqual(sum(value is None for value in policy.values()), 11)
         self.assertEqual(
             policy["cryptography"],
             {
