@@ -67,6 +67,7 @@ async function consumeEventStream(res, handlers) {
   let eventCharacters = 0
   let streamBytes = 0
   let stopped = false
+  let completion
 
   const fail = (message = STREAM_PROTOCOL_ERROR) => {
     if (!stopped) handlers.onError?.(message)
@@ -92,13 +93,17 @@ async function consumeEventStream(res, handlers) {
       return true
     }
     if (obj.done === true) {
-      handlers.onDone?.(obj)
+      completion = handlers.onDone?.(obj)
       stopped = true
       return true
     }
     if (obj.chunk !== undefined) {
       if (typeof obj.chunk !== 'string') return fail()
       if (obj.chunk) handlers.onChunk?.(obj.chunk)
+    }
+    if (obj.reasoning_chunk !== undefined) {
+      if (typeof obj.reasoning_chunk !== 'string') return fail()
+      if (obj.reasoning_chunk) handlers.onReasoningChunk?.(obj.reasoning_chunk)
     }
     if (obj.user_message !== undefined) {
       if (!obj.user_message || typeof obj.user_message !== 'object'
@@ -186,6 +191,7 @@ async function consumeEventStream(res, handlers) {
   } finally {
     try { await reader.cancel() } catch { /* response already closed */ }
   }
+  await completion
 }
 
 export const MEDIA_BASE = ''
@@ -247,6 +253,10 @@ export const api = {
   },
   createConversation: (model_id, title = 'New Chat') =>
     request('/conversations/', { method: 'POST', body: JSON.stringify({ model_id, title }) }),
+  branchConversation: (id, up_to_message_id, model_id) =>
+    request(`/conversations/${id}/branch/`, {
+      method: 'POST', body: JSON.stringify({ up_to_message_id, model_id }),
+    }),
   deleteConversation: (id) => request(`/conversations/${id}/`, { method: 'DELETE' }),
   renameConversation: (id, title) =>
     request(`/conversations/${id}/`, { method: 'PATCH', body: JSON.stringify({ title }) }),

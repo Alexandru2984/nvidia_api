@@ -507,6 +507,222 @@ test('conversation settings enforce the selected model generation contract', asy
   await expectNoPageOverflow(page)
 })
 
+test('reasoning models expose only their supported generation controls on mobile', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await mockAPI(page)
+  const generation = {
+    temperature: { min: 0, max: 1, step: 0.1, default: 0.7 },
+    max_tokens: { min: 64, max: 4096, step: 64, default: 1024 },
+  }
+  await page.route('**/api/models/', (route) => route.fulfill({ json: {
+    models: [
+      {
+        id: 'test/model', name: 'Effort Model', vendor: 'Test', purpose: 'reasoning',
+        generation: {
+          ...generation,
+          top_p: { min: 0.05, max: 1, step: 0.05, default: 1 },
+          reasoning: { mode: 'effort', efforts: ['low', 'high'], default: null },
+        },
+      },
+      {
+        id: 'text/model', name: 'Toggle Model', vendor: 'Test', purpose: 'reasoning',
+        generation: { ...generation, reasoning: { mode: 'toggle', default: null } },
+      },
+      {
+        id: 'basic/model', name: 'Basic Model', vendor: 'Test', purpose: 'assistant',
+        generation,
+      },
+    ],
+    default: 'test/model',
+    availability: {
+      state: 'verified', catalog_models: 3, available_models: 3, unavailable_models: 0,
+    },
+  } }))
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Open conversations' }).click()
+  await page.getByRole('button', { name: /A useful conversation/ }).click()
+  const modelSelect = page.getByLabel('Chat model')
+  await expect(modelSelect.locator('optgroup[label="Reasoning"] option')).toHaveCount(2)
+  const panel = page.locator('.convo-settings')
+  const settings = page.getByTitle(/Conversation settings/)
+  await settings.click()
+  await panel.getByLabel('Top-p').fill('0.8')
+  await expect(panel.getByLabel('Reasoning effort').locator('option')).toHaveCount(3)
+  await panel.getByLabel('Reasoning effort').selectOption('high')
+  let saved = page.waitForRequest((request) =>
+    request.method() === 'PATCH' && new URL(request.url()).pathname === '/api/conversations/1/')
+  await panel.getByRole('button', { name: 'Save' }).click()
+  expect((await saved).postDataJSON()).toMatchObject({ top_p: 0.8, reasoning_effort: 'high' })
+  await expect(panel).toHaveCount(0)
+  await settings.click()
+  await expect(panel.getByLabel('Top-p')).toHaveValue('0.8')
+  await expect(panel.getByLabel('Reasoning effort')).toHaveValue('high')
+  await expectNoPageOverflow(page)
+  await panel.getByLabel('Top-p').fill('')
+  await panel.getByLabel('Reasoning effort').selectOption('')
+  saved = page.waitForRequest((request) =>
+    request.method() === 'PATCH' && new URL(request.url()).pathname === '/api/conversations/1/')
+  await panel.getByRole('button', { name: 'Save' }).click()
+  expect((await saved).postDataJSON()).toMatchObject({ top_p: null, reasoning_effort: '' })
+  await expect(panel).toHaveCount(0)
+
+  await modelSelect.selectOption('text/model')
+  await expect(modelSelect).toHaveValue('text/model')
+  await settings.click()
+  await expect(panel.getByLabel('Top-p')).toHaveCount(0)
+  await panel.getByRole('combobox', { name: 'Reasoning', exact: true }).selectOption('false')
+  saved = page.waitForRequest((request) =>
+    request.method() === 'PATCH' && new URL(request.url()).pathname === '/api/conversations/1/')
+  await panel.getByRole('button', { name: 'Save' }).click()
+  expect((await saved).postDataJSON()).toMatchObject({ reasoning_enabled: false })
+  await expect(panel).toHaveCount(0)
+
+  await modelSelect.selectOption('basic/model')
+  await expect(modelSelect).toHaveValue('basic/model')
+  await settings.click()
+  await expect(panel.getByRole('combobox', { name: 'Reasoning', exact: true })).toHaveCount(0)
+  await expect(panel.getByLabel('Reasoning effort')).toHaveCount(0)
+  await expect(panel.getByLabel('Top-p')).toHaveCount(0)
+  await expectNoPageOverflow(page)
+})
+
+test('provider reasoning streams separately from the answer and survives completion', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await mockAPI(page)
+  await page.addInitScript(() => {
+    const fetch = window.fetch
+    window.fetch = (path, options) => {
+      if (['/api/conversations/1/messages/', '/api/messages/4/regenerate/'].includes(path)
+          && options?.method === 'POST') {
+        const stream = new ReadableStream({
+          start(controller) {
+            window.sendChatEvent = (event) => {
+              controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`))
+              if (event.done) controller.close()
+            }
+          },
+        })
+        return Promise.resolve(new Response(stream, {
+          headers: { 'Content-Type': 'text/event-stream' },
+        }))
+      }
+      return fetch(path, options)
+    }
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Open conversations' }).click()
+  await page.getByRole('button', { name: /A useful conversation/ }).click()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Explain the result')
+  await page.getByTitle('Send').click()
+  await page.waitForFunction(() => typeof window.sendChatEvent === 'function')
+  const userMessage = { id: 3, role: 'user', content: 'Explain the result', attachments: [] }
+  await page.evaluate((message) => {
+    window.sendChatEvent({ user_message: message })
+    window.sendChatEvent({ reasoning_chunk: 'Consider ' })
+    window.sendChatEvent({ reasoning_chunk: '<b>the input</b>' })
+  }, userMessage)
+  const reasoning = page.locator('.provider-reasoning')
+  await expect(reasoning.locator('summary')).toHaveText('Provider reasoning · generating')
+  await reasoning.locator('summary').click()
+  await expect(reasoning.locator('.reasoning-text')).toHaveText('Consider <b>the input</b>')
+  await expect(reasoning.locator('b')).toHaveCount(0)
+  await page.evaluate(() => window.sendChatEvent({ chunk: 'The result is 42.' }))
+  await expect(page.getByText('The result is 42.')).toBeVisible()
+  await page.evaluate((message) => window.sendChatEvent({
+    done: true,
+    user_message: message,
+    assistant_message: {
+      id: 4, role: 'assistant', content: 'The result is 42.', attachments: [],
+      model_id: 'text/model', reasoning_content: 'Consider <b>the input</b>',
+    },
+    conversation: { id: 1, title: 'A useful conversation', model_id: 'test/model', message_count: 4 },
+  }), userMessage)
+  await expect(reasoning.locator('summary')).toHaveText('Provider reasoning')
+  await reasoning.locator('summary').click()
+  await expect(reasoning.locator('.reasoning-text')).toHaveText('Consider <b>the input</b>')
+  await expect(page.getByText('Explain the result', { exact: true })).toHaveCount(1)
+  await expect(reasoning.locator('..').getByText('Text Only · Test')).toBeVisible()
+  await expectNoPageOverflow(page)
+
+  const replacement = {
+    id: 5, role: 'assistant', model_id: 'test/model', content: 'A new result.',
+    reasoning_content: 'A second explanation.', attachments: [],
+  }
+  const conversation = {
+    id: 1, title: 'A useful conversation', model_id: 'test/model', message_count: 4,
+  }
+  await page.route((url) => url.pathname === '/api/conversations/1/', (route) =>
+    route.fulfill({ json: {
+      ...conversation,
+      messages: [
+        { id: 1, role: 'user', content: 'Explain this code', attachments: [] },
+        { id: 2, role: 'assistant', content: 'Previous answer', attachments: [] },
+        userMessage, replacement,
+      ],
+    } }))
+  await page.evaluate(() => { delete window.sendChatEvent })
+  await reasoning.locator('..').getByTitle('Regenerate from this message').click()
+  await page.waitForFunction(() => typeof window.sendChatEvent === 'function')
+  await page.evaluate(() => window.sendChatEvent({ reasoning_chunk: 'A second ' }))
+  await expect(reasoning.locator('summary')).toHaveText('Provider reasoning · generating')
+  await reasoning.locator('summary').click()
+  await expect(reasoning.locator('.reasoning-text')).toHaveText('A second')
+  await page.evaluate((event) => window.sendChatEvent(event), {
+    done: true, assistant_message: replacement, conversation,
+  })
+  await expect(reasoning.locator('summary')).toHaveText('Provider reasoning')
+  await expect(page.getByText('A new result.')).toBeVisible()
+  await reasoning.locator('summary').click()
+  await expect(reasoning.locator('.reasoning-text')).toHaveText('A second explanation.')
+  await expect(reasoning.locator('..').getByText('Test Vision · Test')).toBeVisible()
+  await expectNoPageOverflow(page)
+})
+
+test('malformed provider reasoning clears the optimistic chat stream', async ({ page }) => {
+  await mockAPI(page)
+  await page.route('**/api/conversations/1/messages/', (route) => route.fulfill({
+    contentType: 'text/event-stream',
+    body: 'data: {"reasoning_chunk":"Partial reasoning"}\n\ndata: {"reasoning_chunk":123}\n\n',
+  }))
+  await page.goto('/')
+  await page.getByRole('button', { name: /A useful conversation/ }).click()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Malformed reasoning test')
+  await page.getByTitle('Send').click()
+  await expect(page.getByText('The response stream was invalid. Try again later.')).toBeVisible()
+  await expect(page.locator('.provider-reasoning')).toHaveCount(0)
+  await expect(page.getByText('Malformed reasoning test', { exact: true })).toHaveCount(0)
+})
+
+test('branching from a message opens a separate conversation and preserves the source', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await mockAPI(page)
+  const branch = {
+    id: 9, title: 'A useful conversation (Branch)', model_id: 'test/model',
+    message_count: 1, branched_from: 1, omitted_attachments: 1,
+    messages: [{ id: 12, role: 'user', content: 'Explain this code', attachments: [] }],
+  }
+  await page.route('**/api/conversations/1/branch/', (route) => {
+    expect(route.request().postDataJSON()).toEqual({ up_to_message_id: 1, model_id: 'test/model' })
+    return route.fulfill({ status: 201, json: branch })
+  })
+  await page.route('**/api/conversations/9/**', (route) => route.fulfill({ json: branch }))
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Open conversations' }).click()
+  await page.getByRole('button', { name: /A useful conversation/ }).click()
+  page.once('dialog', async (dialog) => {
+    expect(dialog.message()).toContain('Files are omitted')
+    await dialog.accept()
+  })
+  await page.locator('.msg.user').getByRole('button', { name: 'Branch', exact: true }).click()
+  await expect(page.locator('.title')).toHaveText(branch.title)
+  await expect(page.locator('.msg')).toHaveCount(1)
+  await page.getByRole('button', { name: 'Open conversations' }).click()
+  await expect(page.getByRole('status')).toContainText('1 attachment')
+  await page.getByRole('button', { name: /A useful conversation.*2 msg/ }).click()
+  await expect(page.locator('.msg')).toHaveCount(2)
+  await expectNoPageOverflow(page)
+})
+
 test('2FA enrollment sends and then clears the current password', async ({ page }) => {
   await mockAPI(page)
   const payloads = []
