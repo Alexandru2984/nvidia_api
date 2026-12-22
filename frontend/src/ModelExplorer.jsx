@@ -12,6 +12,7 @@ const MAX_COMPARE = 3
 const PURPOSES = [
   ['all', 'All'],
   ['assistant', 'Assistants'],
+  ['reasoning', 'Reasoning'],
   ['coding', 'Coding'],
   ['translation', 'Translation'],
   ['safety', 'Safety'],

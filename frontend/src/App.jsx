@@ -25,6 +25,7 @@ const FALLBACK_GENERATION = {
 }
 const PURPOSE_GROUPS = [
   ['assistant', 'Assistants'],
+  ['reasoning', 'Reasoning'],
   ['coding', 'Coding'],
   ['translation', 'Translation'],
   ['safety', 'Safety classifiers'],
@@ -727,15 +728,22 @@ function UploadJobTile({ job, onCancel, onRetry, onDismiss }) {
   )
 }
 
-function ConvoSettingsPanel({ convo, model, onSaved, onClose }) {
+function ConvoSettingsPanel({ convo, model, onSaved, onClose, disabled }) {
   const generation = generationFor(model)
   const temperatureSpec = generation.temperature
   const maxTokensSpec = generation.max_tokens
+  const topPSpec = generation.top_p
+  const reasoningSpec = generation.reasoning
   const [systemPrompt, setSystemPrompt] = useState(convo.system_prompt || '')
   const [temperature, setTemperature] = useState(
     convo.temperature ?? temperatureSpec.default,
   )
   const [maxTokens, setMaxTokens] = useState(convo.max_tokens ?? maxTokensSpec.default)
+  const [topP, setTopP] = useState(convo.top_p ?? '')
+  const [reasoningEffort, setReasoningEffort] = useState(convo.reasoning_effort || '')
+  const [reasoningEnabled, setReasoningEnabled] = useState(
+    typeof convo.reasoning_enabled === 'boolean' ? String(convo.reasoning_enabled) : '',
+  )
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
 
@@ -746,6 +754,11 @@ function ConvoSettingsPanel({ convo, model, onSaved, onClose }) {
         system_prompt: systemPrompt,
         temperature: Number(temperature),
         max_tokens: Number(maxTokens),
+        ...(topPSpec ? { top_p: topP === '' ? null : Number(topP) } : {}),
+        ...(reasoningSpec?.mode === 'effort' ? { reasoning_effort: reasoningEffort } : {}),
+        ...(reasoningSpec?.mode === 'toggle' ? {
+          reasoning_enabled: reasoningEnabled === '' ? null : reasoningEnabled === 'true',
+        } : {}),
       })
       onSaved(updated)
     } catch (e) { setError(e.message) }
@@ -787,8 +800,43 @@ function ConvoSettingsPanel({ convo, model, onSaved, onClose }) {
             onChange={(e) => setMaxTokens(e.target.value)}
           />
         </label>
+        {topPSpec && (
+          <label>
+            <span>Top-p</span>
+            <input
+              type="number"
+              min={topPSpec.min}
+              max={topPSpec.max}
+              step={topPSpec.step}
+              placeholder={`Default (${topPSpec.default})`}
+              value={topP}
+              onChange={(e) => setTopP(e.target.value)}
+            />
+          </label>
+        )}
+        {reasoningSpec?.mode === 'effort' && (
+          <label>
+            <span>Reasoning effort</span>
+            <select value={reasoningEffort} onChange={(e) => setReasoningEffort(e.target.value)}>
+              <option value="">Model default</option>
+              {reasoningSpec.efforts.map((effort) => (
+                <option key={effort} value={effort}>{effort[0].toUpperCase() + effort.slice(1)}</option>
+              ))}
+            </select>
+          </label>
+        )}
+        {reasoningSpec?.mode === 'toggle' && (
+          <label>
+            <span>Reasoning</span>
+            <select value={reasoningEnabled} onChange={(e) => setReasoningEnabled(e.target.value)}>
+              <option value="">Model default</option>
+              <option value="true">Enabled</option>
+              <option value="false">Disabled</option>
+            </select>
+          </label>
+        )}
         <div className="cs-actions">
-          <button type="button" className="primary" onClick={save} disabled={busy}>
+          <button type="button" className="primary" onClick={save} disabled={busy || disabled}>
             {busy ? 'Saving…' : 'Save'}
           </button>
           <button type="button" className="link" onClick={onClose}>Close</button>
@@ -797,16 +845,17 @@ function ConvoSettingsPanel({ convo, model, onSaved, onClose }) {
       <div className="cs-hint">
         Limits for {model?.name || 'this model'}: temperature {temperatureSpec.min}–{temperatureSpec.max},
         {' '}up to {maxTokensSpec.max.toLocaleString()} output tokens.
+        {topPSpec && ' Clear top-p to use the model default.'}
       </div>
       {error && <div className="login-error">{error}</div>}
     </div>
   )
 }
 
-function MessageRow({ m, modelLabel, busy, onEdit, onRegenerate }) {
+function MessageRow({ m, modelLabel, busy, onEdit, onRegenerate, onBranch }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(m.content || '')
-  const isPending = m.id === 'pending-regen' || (typeof m.id === 'string' && m.id.startsWith('pending'))
+  const isPending = m.streaming || !Number.isInteger(m.id)
 
   function startEdit() {
     setDraft(m.content || '')
@@ -839,6 +888,14 @@ function MessageRow({ m, modelLabel, busy, onEdit, onRegenerate }) {
                   title="Regenerate from this message"
                 >⟳ Regenerate</button>
               )}
+              {onBranch && (
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() => onBranch(m.id)}
+                  title="Create a new conversation through this message"
+                >Branch</button>
+              )}
             </span>
           )}
         </div>
@@ -846,6 +903,12 @@ function MessageRow({ m, modelLabel, busy, onEdit, onRegenerate }) {
           <div className="msg-attachments">
             {m.attachments.map((a) => <AttachmentTile key={a.id} att={a} />)}
           </div>
+        )}
+        {m.role === 'assistant' && typeof m.reasoning_content === 'string' && m.reasoning_content && (
+          <details className="provider-reasoning">
+            <summary>{m.streaming ? 'Provider reasoning · generating' : 'Provider reasoning'}</summary>
+            <div className="reasoning-text">{m.reasoning_content}</div>
+          </details>
         )}
         {editing ? (
           <div className="message-editor">
@@ -880,6 +943,8 @@ export default function App() {
   const [user, setUser] = useState(null)
   const [registrationMode, setRegistrationMode] = useState('closed')
   const [models, setModels] = useState([])
+  const [modelCatalog, setModelCatalog] = useState([])
+  const [archivedModels, setArchivedModels] = useState({})
   const [defaultModel, setDefaultModel] = useState('')
   const [newConversationModel, setNewConversationModel] = useState('')
   const [availabilityCheckedAt, setAvailabilityCheckedAt] = useState(null)
@@ -892,6 +957,8 @@ export default function App() {
   const [active, setActive] = useState(null)
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
+  const [branching, setBranching] = useState(false)
+  const chatBusy = sending || branching
   const [error, setError] = useState(null)
   const [bootError, setBootError] = useState(null)
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -1060,6 +1127,8 @@ export default function App() {
       .then(([m, c, im, gallery]) => {
         if (cancelled) return
         setModels(m.models)
+        setModelCatalog(m.catalog || m.models)
+        setArchivedModels(m.archived_models || {})
         setDefaultModel(m.default)
         setNewConversationModel('')
         setAvailabilityCheckedAt(m.availability_checked_at || null)
@@ -1154,6 +1223,12 @@ export default function App() {
   const modelLabel = currentModel
     ? `${currentModel.name} · ${currentModel.vendor}`
     : currentModelId ? `${currentModelId.split('/').pop()} · unavailable` : 'No model available'
+  function messageModelLabel(message) {
+    if (!message.model_id) return modelLabel
+    const spec = modelCatalog.find((model) => model.id === message.model_id)
+      || archivedModels[message.model_id]
+    return spec ? `${spec.name} · ${spec.vendor}` : message.model_id
+  }
   const currentCapabilities = capabilitiesFor(currentModel)
   const supportsVision = currentCapabilities.input_modalities.includes('image')
   const imageExtensions = currentCapabilities.attachment_extensions
@@ -1227,7 +1302,7 @@ export default function App() {
   }
 
   async function startNewChat(modelId = defaultModel) {
-    if (sending) return
+    if (sending || branching) return
     if (!modelId) {
       setError('No chat models are currently available.')
       return
@@ -1654,7 +1729,7 @@ export default function App() {
   ) {
     e?.preventDefault?.()
     const text = draft.trim()
-    if (sending || attachmentsBlocked || activeModelUnavailable) return
+    if (sending || branching || attachmentsBlocked || activeModelUnavailable) return
     if (!text && includedPendingAttachments.length === 0) return
     if (!disclosureConfirmed && !user?.provider_disclosure?.accepted) {
       requestProviderDisclosure(() => handleSend(null, true, generationRequestId))
@@ -1705,7 +1780,7 @@ export default function App() {
         setActive((c) => ({
           ...c,
           messages: (c?.messages || []).map((m) =>
-            m.id === tmpUserId ? { ...userMsg, attachments: sendingAttachments } : m,
+            m.id === tmpUserId ? { ...userMsg, id: tmpUserId, attachments: sendingAttachments } : m,
           ),
         }))
       },
@@ -1718,15 +1793,25 @@ export default function App() {
           ),
         }))
       },
+      onReasoningChunk: (chunk) => {
+        setActive((c) => ({
+          ...c,
+          messages: (c?.messages || []).map((m) =>
+            m.id === streamingId ? { ...m, reasoning_content: (m.reasoning_content || '') + chunk } : m,
+          ),
+        }))
+      },
       onDone: (final) => {
         setActive((c) => ({
           ...c,
+          ...final.conversation,
           messages: (c?.messages || [])
-            .filter((m) => m.id !== tmpUserId && m.id !== streamingId)
+            .filter((m) => m.id !== tmpUserId && m.id !== streamingId
+              && m.id !== final.user_message.id && m.id !== final.assistant_message.id)
             .concat([final.user_message, final.assistant_message]),
           message_page: c?.message_page ? {
             ...c.message_page,
-            count: c.message_page.count + 2,
+            count: final.conversation.message_count,
           } : c?.message_page,
         }))
         setConversations((prev) => {
@@ -1886,12 +1971,41 @@ export default function App() {
     } catch (e) { setError(e.message) }
   }
 
+  async function handleBranch(messageId) {
+    if (!active || active.id !== activeId || sending || branching) return
+    const model = currentModel || defaultModelSpec
+    if (!model) return
+    if (!confirm(`Create a separate conversation with ${model.name} through this message? Earlier text and responses are copied. Files are omitted, and the original conversation is preserved.`)) return
+
+    const sourceId = active.id
+    setBranching(true)
+    setError(null)
+    try {
+      const branch = await api.branchConversation(sourceId, messageId, model.id)
+      if (activeIdRef.current !== sourceId) return
+      setConversations((previous) => sortConversations([branch, ...previous]))
+      setConversationCounts((counts) => ({ ...counts, active: counts.active + 1 }))
+      setConversationView('active')
+      setSearch('')
+      setActiveId(branch.id)
+      setActive(branch)
+      setShowConvoSettings(false)
+      setConversationNotice(branch.omitted_attachments
+        ? `Branch created. ${branch.omitted_attachments} ${branch.omitted_attachments === 1 ? 'attachment was' : 'attachments were'} omitted.`
+        : 'Branch created.')
+    } catch (e) {
+      if (activeIdRef.current === sourceId) setError(e.message)
+    } finally {
+      setBranching(false)
+    }
+  }
+
   async function handleRegenerate(
     msgId,
     disclosureConfirmed = false,
     generationRequestId = newGenerationRequestId(),
   ) {
-    if (!active || sending || activeModelUnavailable) return
+    if (!active || sending || branching || activeModelUnavailable) return
     if (!disclosureConfirmed && !user?.provider_disclosure?.accepted) {
       requestProviderDisclosure(() => handleRegenerate(msgId, true, generationRequestId))
       return
@@ -1924,14 +2038,31 @@ export default function App() {
             ),
           }))
         },
+        onReasoningChunk: (chunk) => {
+          setActive((c) => ({
+            ...c,
+            messages: c.messages.map((m) =>
+              m.id === 'pending-regen' ? { ...m, reasoning_content: (m.reasoning_content || '') + chunk } : m,
+            ),
+          }))
+        },
         onDone: async (obj) => {
+          setActive((current) => current?.id === originalConversation.id ? {
+            ...current,
+            ...obj.conversation,
+            messages: current.messages.map((m) => m.id === 'pending-regen' ? obj.assistant_message : m),
+            message_page: current.message_page ? {
+              ...current.message_page,
+              count: obj.conversation.message_count,
+            } : current.message_page,
+          } : current)
+          setConversations((prev) => prev.map((c) =>
+            c.id === obj.conversation.id ? { ...c, ...obj.conversation } : c,
+          ))
           // Refetch the convo so message ids and counts are consistent.
           try {
             const fresh = await api.getConversation(active.id)
-            setActive(fresh)
-            setConversations((prev) => prev.map((c) =>
-              c.id === fresh.id ? { ...c, ...obj.conversation } : c,
-            ))
+            if (activeIdRef.current === fresh.id) setActive(fresh)
           } catch {}
         },
         onError: (msg, status, body) => {
@@ -1959,18 +2090,22 @@ export default function App() {
   }
 
   async function handleSwitchModel(modelId) {
+    if (branching) return false
     if (!active) {
       setNewConversationModel(modelId === defaultModel ? '' : modelId)
       return true
     }
     try {
       const updated = await api.switchModel(active.id, modelId)
-      setActive((c) => ({
+      setActive((c) => c?.id === updated.id ? {
         ...c,
         model_id: updated.model_id,
         temperature: updated.temperature,
         max_tokens: updated.max_tokens,
-      }))
+        top_p: updated.top_p,
+        reasoning_effort: updated.reasoning_effort,
+        reasoning_enabled: updated.reasoning_enabled,
+      } : c)
       setConversations((prev) => prev.map((c) => (c.id === updated.id ? { ...c, model_id: updated.model_id } : c)))
       setError(null)
       return true
@@ -2017,7 +2152,7 @@ export default function App() {
   }
 
   function selectConversation(id) {
-    if (sending) return
+    if (sending || branching) return
     setLoadingEarlierMessages(false)
     chatScrollRestoreRef.current = null
     setActiveId(id)
@@ -2089,8 +2224,8 @@ export default function App() {
       id: 'new-chat', icon: '+', label: 'New chat',
       description: 'Start a fresh conversation with the default model.',
       keywords: ['conversation', 'create'],
-      disabled: sending || !defaultModel,
-      disabledReason: sending ? 'Wait for the current response to finish.' : 'No chat model is available.',
+      disabled: chatBusy || !defaultModel,
+      disabledReason: chatBusy ? 'Wait for the current chat operation to finish.' : 'No chat model is available.',
       restoreFocus: false,
       onRun: async () => {
         setMode('chat')
@@ -2102,8 +2237,8 @@ export default function App() {
       id: 'composer', icon: '↳', label: 'Focus message composer',
       description: 'Return to Chat and place the cursor in your message.',
       keywords: ['prompt', 'type', 'message', 'chat'],
-      disabled: sending || activeModelUnavailable,
-      disabledReason: sending ? 'Wait for the current response to finish.' : 'Choose an available model first.',
+      disabled: chatBusy || activeModelUnavailable,
+      disabledReason: chatBusy ? 'Wait for the current chat operation to finish.' : 'Choose an available model first.',
       restoreFocus: false,
       onRun: () => {
         setMode('chat')
@@ -2115,8 +2250,8 @@ export default function App() {
       id: 'models', icon: '⌘', label: 'Browse models',
       description: 'Search, compare, and choose an available NVIDIA model.',
       keywords: ['explorer', 'compare', 'favorite', 'nvidia'],
-      disabled: sending || models.length === 0,
-      disabledReason: sending ? 'Wait for the current response to finish.' : 'No verified model is available.',
+      disabled: chatBusy || models.length === 0,
+      disabledReason: chatBusy ? 'Wait for the current chat operation to finish.' : 'No verified model is available.',
       restoreFocus: false,
       onRun: () => requestModelExplorer(false),
     },
@@ -2200,7 +2335,7 @@ export default function App() {
           <button className="icon sidebar-close" onClick={() => setSidebarOpen(false)} title="Close">×</button>
         </div>
 
-        <button className="new-chat" disabled={sending || !defaultModel} onClick={() => startNewChat()}>+ New chat</button>
+        <button className="new-chat" disabled={chatBusy || !defaultModel} onClick={() => startNewChat()}>+ New chat</button>
 
         <input
           className="convo-search"
@@ -2256,7 +2391,7 @@ export default function App() {
                 role="group"
                 aria-label={c.title || 'Untitled conversation'}
               >
-                <button className="convo-open" disabled={sending} aria-current={c.id === activeId ? 'page' : undefined} onClick={() => selectConversation(c.id)}>
+                <button className="convo-open" disabled={chatBusy} aria-current={c.id === activeId ? 'page' : undefined} onClick={() => selectConversation(c.id)}>
                   <div className="convo-title">
                     {c.is_pinned && <span className="pin-mark" title="Pinned" aria-label="Pinned">●</span>}
                     {c.title || 'Untitled'}
@@ -2268,7 +2403,7 @@ export default function App() {
                   title="Conversation actions"
                   aria-label="Conversation actions"
                   aria-expanded={conversationMenuId === c.id}
-                  disabled={sending}
+                  disabled={chatBusy}
                   onClick={(ev) => {
                     ev.stopPropagation()
                     conversationMenuButtonRef.current = ev.currentTarget
@@ -2388,7 +2523,7 @@ export default function App() {
                   aria-label="Chat model"
                   aria-describedby={currentModel ? 'model-capability-summary' : undefined}
                   onChange={(e) => handleSwitchModel(e.target.value)}
-                  disabled={sending}
+                  disabled={chatBusy}
                   title={modelLabel}
                 >
                   {activeModelUnavailable && (
@@ -2427,7 +2562,7 @@ export default function App() {
                 attachments={includedPendingAttachments}
                 availabilityCheckedAt={availabilityCheckedAt}
                 availability={modelAvailability}
-                disabled={sending}
+                disabled={chatBusy}
                 openRequest={modelExplorerRequest}
                 onSelect={handleSwitchModel}
                 onSetDefault={handleSetDefaultModel}
@@ -2502,15 +2637,19 @@ export default function App() {
             key={`${active.id}:${currentModelId}`}
             convo={active}
             model={currentModel}
+            disabled={chatBusy}
             onClose={() => setShowConvoSettings(false)}
             onSaved={(updated) => {
-              setActive((c) => (c ? {
+              setActive((c) => (c?.id === updated.id && c.model_id === updated.model_id ? {
                 ...c,
                 system_prompt: updated.system_prompt,
                 temperature: updated.temperature,
                 max_tokens: updated.max_tokens,
+                top_p: updated.top_p,
+                reasoning_effort: updated.reasoning_effort,
+                reasoning_enabled: updated.reasoning_enabled,
               } : c))
-              setShowConvoSettings(false)
+              if (activeIdRef.current === updated.id) setShowConvoSettings(false)
             }}
           />
         )}
@@ -2564,10 +2703,11 @@ export default function App() {
                 <MessageRow
                   key={m.id}
                   m={m}
-                  modelLabel={modelLabel}
-                  busy={sending}
+                  modelLabel={messageModelLabel(m)}
+                  busy={chatBusy}
                   onEdit={handleEditMessage}
                   onRegenerate={handleRegenerate}
+                  onBranch={currentModel || defaultModelSpec ? handleBranch : null}
                 />
               ))}
               <div ref={chatEndRef} />
@@ -2575,6 +2715,7 @@ export default function App() {
           )}
         </div>
 
+        {branching && <div className="model-status-banner" role="status">Creating conversation branch…</div>}
         {error && <div className="error-banner">{error}</div>}
 
         <form
@@ -2716,7 +2857,7 @@ export default function App() {
               aria-label="Add attachments"
               aria-expanded={attachmentMenuOpen}
               aria-controls="attachment-picker"
-              disabled={sending || activeModelUnavailable || !currentModel || fileLimitReached}
+              disabled={chatBusy || activeModelUnavailable || !currentModel || fileLimitReached}
             >📎</button>
             <textarea
               ref={textareaRef}
@@ -2727,7 +2868,7 @@ export default function App() {
               rows={1}
               maxLength={8000}
               aria-label="Message"
-              disabled={sending || activeModelUnavailable}
+              disabled={chatBusy || activeModelUnavailable}
             />
             {sending ? (
               <button
@@ -2741,7 +2882,7 @@ export default function App() {
                 type="submit"
                 className="primary send"
                 disabled={(!draft.trim() && includedPendingAttachments.length === 0) || attachmentsBlocked
-                  || activeModelUnavailable || uploadingCount > 0}
+                  || branching || activeModelUnavailable || uploadingCount > 0}
                 title="Send"
               >↑</button>
             )}

@@ -244,8 +244,12 @@ timed evidence.
   a fixed live count. Model-specific temperature/output-token contracts are
   enforced by API, responsive controls and database constraints; incomplete or
   unmetered streams fail closed without exposing provider details.
-  Expose reasoning, tool use, structured output, and output modality controls only
-  when verified and declared by the selected model.
+  Conversation-specific top-p and reasoning controls now follow the selected
+  model's generation contract. Provider reasoning is streamed and displayed
+  separately from answer text, and message labels resolve the recorded model
+  identity through the visible and archived catalog. Expose tool use,
+  structured output, and output modality controls only when verified and
+  declared by the selected model.
 - **Resilient attachment intake is shipped:** picker, drag/drop, clipboard image
   paste, per-file progress/cancel/retry/dismiss, capability rejection, and
   session-bound state clearing share one bounded queue. Secret-keyed owner-scoped
@@ -392,7 +396,10 @@ timed evidence.
   counts, explicit restore, pin-first ordering, labeled mobile actions, and a
   legacy-compatible rollout contract are covered by backend and browser tests.
   Add user-defined folders plus owner-scoped bulk move/delete/export.
-- Conversation branching and explicit alternative responses on regeneration.
+- **Conversation branching is implemented:** the message action copies the
+  history through a selected message into an independent conversation and
+  explains attachment omission before creation. Add explicit alternative
+  responses on regeneration.
 - Saved prompt library with variables, favorites, tags, and safe import/export.
 - **Per-user chat defaults are shipped:** the owner can persist or reset the model,
   temperature and maximum output-token defaults used by new conversations;

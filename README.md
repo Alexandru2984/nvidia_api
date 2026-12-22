@@ -73,6 +73,16 @@ Fallback requires both a saved opt-in preference and permission on the request.
 Comparison and fallback count additional provider requests against the existing
 budgets. Stored answer and reasoning text share the message byte quota.
 
+The chat model selector includes reasoning models. Conversation settings expose
+top-p, reasoning effort, or a reasoning toggle when the model declares the
+corresponding generation contract. An empty top-p or a model-default reasoning
+selection clears that conversation's override. Provider reasoning streams into
+a separate, collapsible plain-text panel and remains available in message
+history. Assistant message labels use the recorded model ID, including archived
+models. The Branch action creates a separate conversation through the selected
+message; it copies text and reasoning, omits attachments, and preserves the
+source conversation.
+
 ## Privacy and data transparency
 
 The public, responsive Privacy Center is available at `/privacy/` without an
@@ -210,10 +220,11 @@ session-revocation handles are exactly 64 lowercase hexadecimal characters.
 | GET/POST/DELETE | `/account/deletion/` | `{password, code?}` for mutations | session | Shows, schedules, or cancels owner-scoped account deletion. The default grace period is seven days; scheduling is idempotent and never extends an existing deadline. Cancellation closes at the deadline. |
 | GET | `/account/export/` | — | recent strong session | Owner-only JSON stream containing account/chat/preferences/usage data and an attachment manifest, never file bodies or authentication secrets. Limited to 2/day and rejected before streaming above the validated record/byte ceilings. |
 | POST | `/provider-disclosure/` | `{version}` | session | Records the current versioned NVIDIA data-flow acknowledgement; stale or non-integer versions fail closed. |
-| GET | `/models/` | — | session | Returns only currently available NVIDIA models, grouped-purpose and conservative `best_for` guidance, per-model input/attachment capabilities, rounded successful-probe performance, the selected default, probe timestamp, and global attachment limits. Private failure outcomes are never returned. |
+| GET | `/models/` | — | session | Returns selectable NVIDIA models in `models`, visible model metadata in `catalog`, and historical metadata in `archived_models`. Includes generation and attachment capabilities, grouped purpose, conservative guidance, probe performance and timestamp, the selected default, and global attachment limits. Private failure details are never returned. |
 | GET | `/conversations/?q=` | — | session | Scoped to `request.user`; `q` searches titles and message text. |
 | POST | `/conversations/` | `{model_id?, title?}` | session | Enforces the durable per-user conversation limit atomically. |
-| GET/PATCH/DELETE | `/conversations/<id>/` | `{title?, model_id?, system_prompt?, temperature?, max_tokens?}` | session | 404 if not owned. Params: temp 0–1, tokens 64 through the selected model's advertised ceiling, prompt ≤4000 chars. |
+| GET/PATCH/DELETE | `/conversations/<id>/` | `{title?, model_id?, system_prompt?, temperature?, max_tokens?, top_p?, reasoning_effort?, reasoning_enabled?}` | session | 404 if not owned. Generation values follow the selected model's advertised contract, with system prompts limited to 4,000 characters. Clear optional overrides using null or an empty reasoning effort. |
+| POST | `/conversations/<id>/branch/` | `{model_id?, up_to_message_id?, title?}` | session | Creates an owner-scoped conversation through the selected source message (or all messages if omitted). Copies saved text and reasoning, leaves attachments in the source, enforces storage quotas, and returns the new conversation and omitted attachment count. |
 | POST | `/conversations/<id>/messages/` | `{content, model_id?, attachment_ids?}` | session | Atomically reserves both saved-message slots before proxying to NVIDIA. The effective model is validated before any override is saved; incompatible type, MIME, byte size, image count, storage quota, or output bound fails closed. |
 | GET | `/conversations/<id>/export/` | — | recent strong session | Owner-scoped Markdown stream; limited to 10/hour and rejected before streaming when its conservative estimate exceeds `CHAT_MAX_EXPORT_BYTES`. |
 | GET | `/attachments/?kind=` | — | session | List user's attachments (optionally filter by `image`/`document`/`generated_image`). |
