@@ -95,7 +95,7 @@ new writes back with SQLite `.backup`, restore the saved unit and restart.
 
 The public receiver must never execute deploy commands directly. It runs as the
 dedicated `webhook-cicd` user, validates GitHub's existing HMAC and branch rules,
-and writes only to 17 pre-created request files. It cannot create new queue
+and writes only to 15 pre-created request files. It cannot create new queue
 entries, see `/home`, access sudo, or reach a non-loopback address.
 
 A root dispatcher reads no request body or command: it checks only the fixed
@@ -115,7 +115,7 @@ sudo useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nol
 sudo install -d -o root -g webhook-cicd -m 0750 /etc/webhook-cicd
 sudo install -d -o root -g root -m 0755 /var/lib/webhook-cicd
 sudo install -d -o root -g webhook-cicd -m 0710 /var/lib/webhook-cicd/requests
-for id in brainfuck cobol code-forest crystal deaddrop drogon-blog lisp lua nvidia pastebox taskmanager ruby pdf-editor pcep expense pixel-art micu-market; do
+for id in brainfuck cobol code-forest crystal drogon-blog lisp lua nvidia pastebox taskmanager ruby pcep expense pixel-art micu-market; do
   sudo install -o root -g webhook-cicd -m 0620 /dev/null "/var/lib/webhook-cicd/requests/$id"
 done
 sudo install -o root -g webhook-cicd -m 0620 /dev/null /var/lib/webhook-cicd/requests/self-test
@@ -129,17 +129,37 @@ or changing its HMAC secret. For every hook, replace `execute-command` with
 argument. Install the four tracked units, daemon-reload, enable/start the path
 and receiver, then make the legacy config copies root-only.
 
-Acceptance requires: all 17 HMAC and main-branch rules remain present; an
+Acceptance requires: all 15 HMAC and main-branch rules remain present; an
 unsigned request causes no queue/deploy; a synthetic `self-test` request starts
 only a no-op test instance; the receiver namespace cannot see `/home/micu`; the
 request directory rejects new filenames; loopback and public hook endpoints
 respond; and the receiver's systemd exposure is `OK`. Do not trigger a real
 project deploy merely to test this boundary.
 
-The old mapping has known operational debt: multiple checkout paths are not Git
-worktrees and multiple legacy target unit names no longer exist. This migration
-preserves those mappings rather than guessing replacements. Repair each hook
-only with that project's build, migration, health and rollback contract.
+`webhook-cicd-deploy` waits until every workflow run and check of the pushed
+commit is green. It then updates a clean checkout of `main` to exactly that
+commit and continues by target type:
+
+| Type | Targets | After the checkout is updated |
+| --- | --- | --- |
+| `restart` | lisp, lua, ruby | Installs gems and assets (ruby), restarts, and waits for a stable health check. A failure restores the previous commit. |
+| `release` | cobol, nvidia, pastebox, taskmanager, pixel-art, micu-market | Never restarts. The service runs a release that an operator builds, and the log says `NOT RELEASED` when that release lacks the new commit. |
+| `docker` | expense, pcep | Applies compose changes to the pinned image and waits until it is healthy. New images are built by hand, with the same `NOT RELEASED` line. |
+| `project` | brainfuck, code-forest, crystal, drogon-blog | Runs the project's own script, which verifies the new version before or after activation. |
+
+`Deploy OK` therefore means that the named commit answers its health check. Every
+failure ends the unit with an error, which sends an alert through
+`swift-vapor-alert@.service`. A commit that changes only documentation, tests or
+CI does not restart a `restart` target.
+
+A restart cannot apply a change under `db/` (ruby) or in `deps.lock.json` (lisp),
+so such a commit is refused before anything changes. Apply it by hand: update the
+checkout with `git merge --ff-only origin/main`, run the migration or install the
+locked sources, then restart the service.
+
+`scripts/test_webhook_deploy.py` covers these rules with stand-in commands. After
+a change is merged, install the files from the checkout with the `install`
+command above, then run `systemctl daemon-reload` if the unit changed.
 
 Install `ops/nginx/shared-host/webhook-rate-limit.conf` in `/etc/nginx/conf.d/`
 and the tracked webhook vhost in `/etc/nginx/sites-available/`, then run

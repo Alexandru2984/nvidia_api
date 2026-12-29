@@ -95,7 +95,8 @@ jobs:
       - name: Security operations tests
         run: |
           bash -n ../scripts/*.sh
-          shellcheck ../scripts/*.sh
+          shellcheck ../scripts/*.sh ../ops/systemd/shared-host/scripts/webhook-cicd-*
+          python ../scripts/test_webhook_deploy.py
           python ../scripts/test_security_monitor.py
           python ../scripts/test_privacy_logging.py
           python ../scripts/test_privacy_notice_contract.py

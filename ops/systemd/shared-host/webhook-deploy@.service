@@ -2,6 +2,7 @@
 Description=Allowlisted deployment for webhook target %i
 After=network-online.target
 Wants=network-online.target
+OnFailure=swift-vapor-alert@%n.service
 
 [Service]
 Type=oneshot
@@ -12,29 +13,29 @@ ExecStart=/usr/local/libexec/webhook-cicd-deploy %i
 TimeoutStartSec=20min
 UMask=0022
 
+NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
 PrivateMounts=yes
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindPaths=/home/micu/apps/cicd/logs
-BindPaths=-/home/micu/brainfuck
-BindPaths=-/home/micu/cobol
-BindPaths=-/home/micu/code-forest
 BindPaths=-/home/micu/crystal
-BindPaths=-/home/micu/deaddrop
 BindPaths=-/home/micu/drogon_blog
-BindPaths=-/home/micu/lisp
-BindPaths=-/home/micu/lua
 BindPaths=-/home/micu/nvidia
 BindPaths=-/home/micu/pastebox
 BindPaths=-/home/micu/taskmanager
 BindPaths=-/home/micu/ruby_on_rails
-BindPaths=-/home/micu/pdf_Editor_v2
 BindPaths=-/home/micu/PCEP_webApp
 BindPaths=-/home/micu/expenseTracker_cs
-BindPaths=-/home/micu/pixel-art-multiplayer
 BindPaths=-/home/micu/Micu_market
+BindPaths=-/srv/canary/brainfuck.micutu.com/app
+BindPaths=-/srv/canary/cobol.micutu.com/app
+BindPaths=-/srv/canary/forest.micutu.com/project
+BindPaths=-/srv/canary/lisp.micutu.com/project
+BindPaths=-/srv/canary/lua.micutu.com
+BindPaths=-/srv/canary/pixelart.micutu.com/app
+BindReadOnlyPaths=-/home/micu/.local/share/drogon-blog/drogon-1.9.14
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
