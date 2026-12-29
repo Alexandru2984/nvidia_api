@@ -91,6 +91,20 @@ that `videoapp` can update its state database but cannot write the checkout or s
 other projects below `/home/micu`. On rollback, stop the isolated unit, copy
 new writes back with SQLite `.backup`, restore the saved unit and restart.
 
+## Shared Redis
+
+The applications share one Redis server on the loopback interface. Each has its own account, limited to its key prefixes and
+to the commands it uses. The default account is off, no application has a Pub/Sub channel, and only `ops_admin` can
+administer the server. `redis/users.acl.template` is the policy, with `#HASH` in place of the SHA-256 of each password.
+
+`python3 scripts/test_redis_acl.py` checks the policy on a disposable server without a network port. To change access,
+edit the template, run the test, then make the same change in `/etc/redis/users.acl` and run `ACL LOAD` as `ops_admin`.
+This prints nothing when the live policy matches the template:
+
+```bash
+sudo sed -E 's/#[0-9a-f]{64}/#HASH/g' /etc/redis/users.acl | diff - ops/systemd/shared-host/redis/users.acl.template
+```
+
 ## Webhook CI/CD
 
 The public receiver must never execute deploy commands directly. It runs as the
