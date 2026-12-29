@@ -1,0 +1,5 @@
+user default off resetpass resetkeys resetchannels -@all
+user ops_admin on sanitize-payload #HASH ~* &* +@all
+user app_micumarket on sanitize-payload #HASH resetchannels ~micumarket:* ~:1:* ~asgi* ~micu:ws:* -@all +ping +hello +auth +select +quit +reset +client|setinfo +client|setname +client|id +get +set +del +exists +mget +expire +persist +ttl +incrby +decrby +multi +exec +discard +watch +unwatch +eval +evalsha +script|load +script|exists +time +zadd +zrem +zcard +zcount +zscore +zrange +zremrangebyscore +zpopmin +bzpopmin
+user app_video on sanitize-payload #HASH resetchannels ~video:* -@all +ping +hello +auth +select +quit +reset +client|setinfo +client|setname +client|id +get +set +del +exists +mget +expire +persist +ttl +incrby +decrby +multi +exec +discard +watch +unwatch +eval +evalsha +script|load +script|exists +time +zadd +zrem +zcard +zcount +zscore +zrange +zremrangebyscore +zpopmin +bzpopmin
+user app_blog on sanitize-payload #HASH resetchannels ~blog:* -@all +auth +ping +setex +del +exists +sadd +srem +scard

@@ -97,6 +97,7 @@ jobs:
           bash -n ../scripts/*.sh
           shellcheck ../scripts/*.sh ../ops/systemd/shared-host/scripts/webhook-cicd-*
           python ../scripts/test_webhook_deploy.py
+          REDIS_TEST_IMAGE=redis:8.0.5-alpine@sha256:b5702e25848b46739e70c0e446d52c6ef47dc9f05344fecd6f1c1c376200f40a python ../scripts/test_redis_acl.py
           python ../scripts/test_security_monitor.py
           python ../scripts/test_privacy_logging.py
           python ../scripts/test_privacy_notice_contract.py
