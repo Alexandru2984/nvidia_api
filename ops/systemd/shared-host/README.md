@@ -183,6 +183,12 @@ so such a commit is refused before anything changes. Apply it by hand: update th
 checkout with `git merge --ff-only origin/main`, run the migration or install the
 locked sources, then restart the service.
 
+To see which commit every application really runs, run `release-status` as `micu`
+(installed in `/usr/local/bin`, optionally with names of applications). It reads running
+processes and containers, compares them with `main` on GitHub and changes nothing. Exit
+code 1 means that the parts of one application run different commits, or that a process
+still runs a replaced release.
+
 `scripts/test_webhook_deploy.py` covers these rules with stand-in commands. After
 a change is merged, install the files from the checkout with the `install`
 command above, then run `systemctl daemon-reload` if the unit changed.

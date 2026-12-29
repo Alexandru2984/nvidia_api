@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Shows which commit every application really runs, next to the tip of main on GitHub.
+#
+#   release-status [name...]      run as micu; it changes nothing
+#
+# "Runs" is read from the running process or container, not from a checkout: a merge, a pull
+# or a new "current" link does not change what a process has loaded. Exit code 1 means that
+# the parts of an application run different commits, or that a process still runs a release
+# that is no longer the current one. An application that only waits for a release is not an error.
+set -euo pipefail
+
+status=0
+printf '%-14s %-9s %-9s %s\n' APPLICATION MAIN RUNS STATE
+
+# The release directory that the main process of a unit was started from.
+process_release() {
+    local pid link
+    pid=$(systemctl show -p MainPID --value "$1")
+    [[ "$pid" != 0 ]] || return 0
+    for link in cwd exe; do
+        link=$(sudo -n readlink "/proc/$pid/$link" || true)
+        [[ "$link" == */releases/* || "$link" == *-releases/* ]] && { printf '%s\n' "$link"; return; }
+    done
+}
+
+# app NAME CHECKOUT PART=COMMIT...
+app() {
+    local name=$1 checkout=$2 main live='' part commit note='' state changed
+    shift 2
+    [[ ${#wanted[@]} == 0 || " ${wanted[*]} " == *" $name "* ]] || return 0
+    main=$(timeout 15 git -C "$checkout" ls-remote --quiet origin refs/heads/main refs/heads/master 2>/dev/null | head -n 1 | cut -c1-40 || true)
+    for part in "$@"; do
+        commit=${part#*=}
+        if [[ ! "$commit" =~ ^[0-9a-f]{7,40}$ ]]; then
+            note+=" ${part%%=*}:unknown"
+        elif [[ -z "$live" ]]; then
+            live=$commit
+        elif [[ "${live:0:7}" != "${commit:0:7}" ]]; then
+            note+=" ${part%%=*}:${commit:0:7}"
+        fi
+    done
+    if [[ -n "$note" || -z "$live" ]]; then
+        state="MISMATCH$note"; status=1
+    elif [[ -z "$main" ]]; then
+        state="GitHub did not answer"
+    elif [[ "$main" == "$live"* ]]; then
+        state="current"
+    elif ! git -C "$checkout" cat-file -e "$main^{commit}" 2>/dev/null || ! git -C "$checkout" cat-file -e "$live^{commit}" 2>/dev/null; then
+        state="behind; the checkout does not have both commits"
+    else
+        changed=$(git -C "$checkout" diff --name-only "$live" "$main" -- . ':!*.md' ':!docs' ':!.github' ':!test' ':!tests' ':!spec' | wc -l)
+        if ((changed == 0)); then state="current; only documentation, tests or CI differ"; else state="$changed changed files wait"; fi
+    fi
+    printf '%-14s %-9s %-9s %s\n' "$name" "${main:0:7}" "${live:0:7}" "$state"
+}
+
+label() { docker inspect "$1" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' 2>/dev/null || true; }
+tag() { docker inspect "$1" --format '{{.Config.Image}}' 2>/dev/null | sed 's/.*://' || true; }
+file() { sed -n "$2" "$1" 2>/dev/null || true; }
+# The commit of a release, but only if the process runs that release.
+running() { [[ -n "$1" && "$1" == "$(readlink -f "$2")"* ]] && printf '%s\n' "$3" || printf 'old-release\n'; }
+
+# For a unit that shows no release path: it must have started after the link was changed.
+started_after() {
+    local started
+    started=$(systemctl show -p ExecMainStartTimestamp --value --timestamp=unix "$1")
+    [[ "${started#@}" =~ ^[0-9]+$ ]] && ((${started#@} >= $(stat -c %Y "$2"))) && printf '%s\n' "$3" || printf 'old-release\n'
+}
+
+wanted=("$@")
+home=/home/micu
+jobs=$home/.local/state/cinetrack/jobs/current
+
+app cinetrack "$home/vazute/cineTrack" backend="$(label cinetrack-backend-1)" frontend="$(label cinetrack-frontend-1)" \
+    jobs="$(basename "$(readlink -f "$jobs")")"
+app video "$home/Video" server="$(running "$(process_release video)" /opt/video/current "$(basename "$(readlink -f /opt/video/current)")")"
+app rasterveil "$home/RasterVeil" api="$(tag rasterveil-api)" web="$(tag rasterveil-web)"
+blog=$home/drogon_blog/build
+blog_pid=$(systemctl show -p MainPID --value drogon-blog)
+blog_commit=$(file "$blog/RELEASE" 's/^revision=//p')
+[[ "$(sudo -n sha256sum "/proc/$blog_pid/exe" 2>/dev/null | cut -d' ' -f1)" == "$(file "$blog/RELEASE" 's/^binary_sha256=//p')" ]] || blog_commit=old-binary
+app drogon-blog "$home/drogon_blog" server="$blog_commit"
+app taskmanager "$home/taskmanager" server="$(running "$(process_release taskmanager)" /opt/taskmanager/current \
+    "$(jq -r .revision /opt/taskmanager/current/REVISION.json)")"
+app pixel-art /srv/canary/pixelart.micutu.com/app server="$(started_after pixelart-canary /opt/pixel-art/current \
+    "$(jq -r .commit /opt/pixel-art/current/release.json)")"
+app aichat "$home/nvidia" backend="$(running "$(process_release aichat-backend)" /opt/aichat-backend-current \
+    "$(cat /opt/aichat-backend-current/.release-commit)")"
+app magazin "$home/magazin" backend="$(tag magazin-backend-1)" worker="$(tag magazin-worker-1)" web="$(tag magazin-web-1)"
+app poker "$home/poker" server="$(running "$(process_release micupoker)" /opt/micupoker/current \
+    "$(basename "$(readlink -f /opt/micupoker/current)" | cut -d- -f1)")"
+app market "$home/Micu_market" server="$(running "$(process_release micu-market)" /opt/micu-market/current \
+    "$(basename "$(readlink -f /opt/micu-market/current)" | cut -d- -f1)")"
+exit "$status"
