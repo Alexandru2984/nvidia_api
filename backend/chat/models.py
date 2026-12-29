@@ -244,7 +244,7 @@ class ChatPreference(models.Model):
         blank=True,
         validators=[MinValueValidator(TOP_P_MIN), MaxValueValidator(TOP_P_MAX)],
     )
-    fallback_enabled = models.BooleanField(default=False)
+    fallback_enabled = models.BooleanField(default=False, db_default=False)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -326,7 +326,7 @@ class Conversation(models.Model):
         blank=True,
         validators=[MinValueValidator(TOP_P_MIN), MaxValueValidator(TOP_P_MAX)],
     )
-    reasoning_effort = models.CharField(max_length=16, blank=True, default='')
+    reasoning_effort = models.CharField(max_length=16, blank=True, default='', db_default='')
     reasoning_enabled = models.BooleanField(null=True, blank=True)
     is_pinned = models.BooleanField(default=False)
     archived_at = models.DateTimeField(null=True, blank=True)
@@ -599,10 +599,10 @@ class Message(models.Model):
     ]
     conversation = models.ForeignKey(Conversation, related_name='messages', on_delete=models.CASCADE)
     role = models.CharField(max_length=16, choices=ROLE_CHOICES)
-    model_id = models.CharField(max_length=160, blank=True, default='')
+    model_id = models.CharField(max_length=160, blank=True, default='', db_default='')
     content = models.TextField()
-    reasoning_content = models.TextField(blank=True, default='')
-    response_meta = models.JSONField(default=dict, blank=True)
+    reasoning_content = models.TextField(blank=True, default='', db_default='')
+    response_meta = models.JSONField(default=dict, db_default={}, blank=True)
     # Database-derived bytes for both stored text fields, so UTF-8 and bulk
     # writes cannot undercount the message storage budget.
     content_bytes = models.GeneratedField(
