@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Deploys one allowlisted project once the pushed commit has passed its CI.
+# Installed as /usr/local/libexec/webhook-cicd-deploy; README.md in the parent
+# directory explains the target types and the steps that stay manual.
 set -euo pipefail
 
 if (( $# != 1 )); then
@@ -12,30 +15,71 @@ if [[ "$hook_id" == self-test ]]; then
     exit 0
 fi
 
-deploy_type=systemd
+# Tests point this at a scratch directory. The systemd unit never sets it.
+root=${WEBHOOK_CICD_ROOT:-}
+
+# restart: the service runs from the checkout.
+# release: the service runs a separately built release that only an operator
+#          publishes, so this script updates the checkout and reports the gap.
+# docker:  the image is built and pinned by hand; only compose changes apply here.
+# project: the project's own script builds, verifies, activates and rolls back.
+target='' ready_url='' manual_paths='' publish_with=''
 case "$hook_id" in
-    brainfuck) workdir=/home/micu/brainfuck; target=brainfuck.service ;;
-    cobol) workdir=/home/micu/cobol; target=cobol.service ;;
-    code-forest) workdir=/home/micu/code-forest; target=code-forest.service ;;
-    crystal) workdir=/home/micu/crystal; target=traffic-analyzer.service ;;
-    deaddrop) workdir=/home/micu/deaddrop; target=deaddrop.service ;;
-    drogon-blog) workdir=/home/micu/drogon_blog; deploy_type=special; target= ;;
-    lisp) workdir=/home/micu/lisp; target=lisp-app.service ;;
-    lua) workdir=/home/micu/lua; target=lua-app.service ;;
-    nvidia) workdir=/home/micu/nvidia; target=nvidia-chat.service ;;
-    pastebox) workdir=/home/micu/pastebox; target=pastebox.service ;;
-    taskmanager) workdir=/home/micu/taskmanager; target=taskmanager.service ;;
-    ruby) workdir=/home/micu/ruby_on_rails; target=bookmarks.service ;;
-    pdf-editor) workdir=/home/micu/pdf_Editor_v2; target=pdfeditor.service ;;
-    pcep) workdir=/home/micu/PCEP_webApp; deploy_type=docker; target= ;;
-    expense) workdir=/home/micu/expenseTracker_cs; deploy_type=docker; target= ;;
-    pixel-art) workdir=/home/micu/pixel-art-multiplayer; target=pixelart.service ;;
-    micu-market) workdir=/home/micu/Micu_market; target=micu-market.service ;;
+    lisp) deploy_type=restart; workdir=/srv/canary/lisp.micutu.com/project; target=lisp-canary.service
+        ready_url=http://127.0.0.1:8093/healthz; manual_paths='^deps\.lock\.json$' ;;
+    lua) deploy_type=restart; workdir=/srv/canary/lua.micutu.com; target=lua-recon-canary.service
+        ready_url=http://127.0.0.1:8084/api/health ;;
+    ruby) deploy_type=restart; workdir=/home/micu/ruby_on_rails; target=bookmarks.service
+        ready_url=http://127.0.0.1:3001/up; manual_paths='^db/' ;;
+    cobol) deploy_type=release; workdir=/srv/canary/cobol.micutu.com/app; target=cobol-canary.service
+        publish_with=./deploy.sh ;;
+    nvidia) deploy_type=release; workdir=/home/micu/nvidia; target=aichat-backend.service
+        publish_with='scripts/deploy_backend.sh and scripts/deploy_frontend.sh' ;;
+    pastebox) deploy_type=release; workdir=/home/micu/pastebox; target=pastebox.service
+        publish_with=scripts/deploy-vps.sh ;;
+    taskmanager) deploy_type=release; workdir=/home/micu/taskmanager; target=taskmanager.service
+        publish_with=docs/DEPLOY.md ;;
+    pixel-art) deploy_type=release; workdir=/srv/canary/pixelart.micutu.com/app; target=pixelart-canary.service
+        publish_with='ops/prepare-release.py and ops/deploy.py' ;;
+    micu-market) deploy_type=release; workdir=/home/micu/Micu_market; target=micu-market.service
+        publish_with=scripts/deploy_release.sh ;;
+    expense) deploy_type=docker; workdir=/home/micu/expenseTracker_cs; target=api
+        publish_with=deploy.md ;;
+    pcep) deploy_type=docker; workdir=/home/micu/PCEP_webApp; target=backend
+        publish_with=scripts/deploy_backend.py ;;
+    brainfuck) deploy_type=project; workdir=/srv/canary/brainfuck.micutu.com/app; target=brainfuck-canary.service ;;
+    code-forest) deploy_type=project; workdir=/srv/canary/forest.micutu.com/project; target='code-forest-canary.service' ;;
+    crystal) deploy_type=project; workdir=/home/micu/crystal; target=traffic-analyzer.service ;;
+    drogon-blog) deploy_type=project; workdir=/home/micu/drogon_blog; target=drogon-blog.service ;;
     *)
         printf 'rejected unknown hook id\n' >&2
         exit 65
         ;;
 esac
+workdir=$root$workdir
+
+# Validate the real source and target before any pull or restart.
+[[ -d "$workdir" ]] || { printf 'Missing source directory: %s\n' "$workdir" >&2; exit 66; }
+git -C "$workdir" rev-parse --is-inside-work-tree >/dev/null
+if [[ "$deploy_type" != docker ]]; then
+    [[ "$(systemctl show "$target" -p LoadState --value)" == loaded ]] || {
+        printf 'Missing systemd unit: %s\n' "$target" >&2; exit 66;
+    }
+fi
+if [[ "${WEBHOOK_CICD_CHECK_ONLY:-0}" == 1 ]]; then
+    if [[ "$deploy_type" == docker ]]; then
+        docker compose --project-directory "$workdir" --dry-run up -d \
+            --no-deps --no-build --pull never "$target"
+    elif [[ "$hook_id" == drogon-blog ]]; then
+        [[ -x /usr/local/libexec/webhook-blog-deploy ]]
+        [[ -x /usr/local/libexec/webhook-blog-runtime-check ]]
+        test -r /home/micu/.local/share/drogon-blog/drogon-1.9.14/lib/cmake/Drogon/DrogonConfig.cmake
+        test -r /home/micu/.local/share/drogon-blog/drogon-1.9.14/lib/cmake/Trantor/TrantorConfig.cmake
+    fi
+    printf 'Checked hook=%s type=%s workdir=%s target=%s\n' \
+        "$hook_id" "$deploy_type" "$workdir" "$target"
+    exit 0
+fi
 
 if [[ "${WEBHOOK_CICD_DRY_RUN:-0}" == 1 ]]; then
     printf 'validated hook=%s type=%s workdir=%s target=%s\n' \
@@ -43,28 +87,222 @@ if [[ "${WEBHOOK_CICD_DRY_RUN:-0}" == 1 ]]; then
     exit 0
 fi
 
-if [[ "$deploy_type" == special ]]; then
-    log_file="/home/micu/apps/cicd/logs/$hook_id.log"
-    DEPLOY_LOG="$log_file" exec /home/micu/drogon_blog/scripts/deploy.sh
+api() { curl -fsS --max-time 15 "https://api.github.com/repos/$1"; }
+
+# Prints success, failure or pending for one commit. Every workflow run must have
+# finished: a job that needs another one has no check run until that one ends, so
+# check runs alone can look green too early. Then every check run must be good,
+# including those of other apps. Network errors, partial pages, missing and
+# cancelled runs count as pending, so an unknown state is never deployed.
+ci_state() {
+    local runs state
+    runs=$(api "$1/actions/runs?head_sha=$2&per_page=100") || return 1
+    state=$(jq -er '
+        if .total_count != (.workflow_runs | length) then "pending" else
+        [.workflow_runs[] | select((.path // "") | startswith("dynamic/dependabot/") | not)]
+        | group_by([.workflow_id, .event]) | map(max_by(.id) | .conclusion // "pending")
+        | if any(. == "failure" or . == "timed_out" or . == "action_required" or . == "startup_failure") then "failure"
+          elif any(. != "success" and . != "skipped" and . != "neutral") or all(. != "success") then "pending"
+          else "success" end end' <<<"$runs") || return 1
+    [[ "$state" == success ]] || { printf '%s\n' "$state"; return; }
+    api "$1/commits/$2/check-runs?per_page=100" | jq -er --argjson runs "$runs" '
+        ([$runs.workflow_runs[] | select((.path // "") | startswith("dynamic/dependabot/") | not)]
+            | group_by([.workflow_id, .event]) | map(max_by(.id) | .check_suite_id)) as $current
+        | if .total_count != (.check_runs | length) then "pending" else
+        [.check_runs[] | select(.app.slug != "github-actions" or (.check_suite.id | IN($current[])))
+            | .conclusion // "pending"]
+        | if any(. == "failure" or . == "timed_out" or . == "action_required" or . == "startup_failure") then "failure"
+          elif any(. == "pending" or . == "cancelled" or . == "stale") or all(. != "success") then "pending"
+          else "success" end end'
+}
+
+# Sets DEPLOY_REVISION to the tip of origin/main once its CI is green. Fetches on
+# every poll because systemd drops a second webhook while this one waits.
+wait_for_green_ci() {
+    local slug state=pending poll
+    slug=$(git -C "$workdir" remote get-url origin | sed -E 's#^.*github\.com[:/]##; s#\.git$##')
+    [[ "$slug" == Alexandru2984/* ]] || { printf 'Unexpected origin: %s\n' "$slug" >&2; exit 67; }
+    for ((poll = 0; poll < ${WEBHOOK_CICD_POLLS:-12}; poll++)); do
+        ((poll == 0)) || sleep 90  # the anonymous API allows 60 requests an hour
+        git -C "$workdir" fetch --quiet origin main || continue
+        DEPLOY_REVISION=$(git -C "$workdir" rev-parse refs/remotes/origin/main)
+        state=$(ci_state "$slug" "$DEPLOY_REVISION") || state=pending
+        [[ "$state" == pending ]] || break
+    done
+    [[ "$state" == success ]] || {
+        printf 'Not deployed: CI is %s for %s %s\n' "$state" "$slug" "${DEPLOY_REVISION:-unknown}" >&2
+        exit 1
+    }
+    export DEPLOY_REVISION
+}
+
+# The service must run the tested commit and nothing else. A checkout on another
+# branch, with extra commits or with local edits is left alone, and so is its service.
+checkout_tested_revision() {
+    local branch
+    branch=$(git -C "$workdir" branch --show-current)
+    [[ "$branch" == main ]] || {
+        printf 'Not deployed: %s is on branch %s\n' "$workdir" "${branch:-(detached)}" >&2; exit 1; }
+    [[ -z "$(git -C "$workdir" status --porcelain --untracked-files=no)" ]] || {
+        printf 'Not deployed: %s has local changes\n' "$workdir" >&2; exit 1; }
+    git -C "$workdir" merge --ff-only --quiet "$DEPLOY_REVISION"
+    [[ "$(git -C "$workdir" rev-parse HEAD)" == "$DEPLOY_REVISION" ]] || {
+        printf 'Not deployed: %s has commits that are not on origin/main\n' "$workdir" >&2; exit 1; }
+}
+
+# Lists the files changed since commit $1 that can reach a running service.
+runtime_changes() {
+    git -C "$workdir" diff --name-only "$1" "$DEPLOY_REVISION" -- . \
+        ':!*.md' ':!docs' ':!.github' ':!test' ':!tests' ':!spec'
+}
+
+known_commit() { [[ -n "$1" ]] && git -C "$workdir" cat-file -e "$1^{commit}" 2>/dev/null; }
+
+# Says whether the separately built release $1 contains the tested commit.
+report_release() {
+    local live=$1 waiting
+    if ! known_commit "$live"; then
+        printf 'NOT RELEASED: %s is checked out, but the live release has no known commit. Publish with: %s\n' \
+            "$DEPLOY_REVISION" "$publish_with"
+        return
+    fi
+    waiting=$(runtime_changes "$live" | grep -c . || true)
+    if (( waiting == 0 )); then
+        printf 'Nothing to publish: the live release %s has every runtime change of %s\n' "$live" "$DEPLOY_REVISION"
+    else
+        printf 'NOT RELEASED: %s is checked out, but %s is live. %s changed files wait. Publish with: %s\n' \
+            "$DEPLOY_REVISION" "$live" "$waiting" "$publish_with"
+    fi
+}
+
+live_release() {
+    case "$hook_id" in
+        cobol) basename "$(readlink -f "$root/srv/canary/cobol.micutu.com/current")" | sed 's/.*-//' ;;
+        micu-market) basename "$(readlink -f "$root/opt/micu-market/current")" | cut -d- -f1 ;;
+        nvidia) cat "$root/opt/aichat-backend-current/.release-commit" ;;
+        pixel-art) jq -r .commit "$root/opt/pixel-art/current/release.json" ;;
+        taskmanager) jq -r .revision "$root/opt/taskmanager/current/REVISION.json" ;;
+        *) return 1 ;; # pastebox records no commit
+    esac
+}
+
+# Installs what the checked-out commit needs. The old process still serves meanwhile.
+prepare() {
+    [[ "$hook_id" == ruby ]] || return 0
+    (cd "$workdir" && BUNDLE_FROZEN=true bundle install --quiet &&
+        cp -p public/assets/.manifest.json "$log_dir/ruby-assets-manifest.json" &&
+        RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails assets:precompile)
+}
+
+# A crashing service counts as active until it exits, and again after each automatic
+# restart, so the counter that the restart above has set to zero is checked as well.
+restart_and_wait() {
+    local attempt good=0
+    systemctl --no-ask-password restart -- "$target" || return 1
+    for ((attempt = 0; attempt < 60; attempt++)); do
+        sleep 1
+        [[ "$(systemctl show "$target" -p NRestarts --value)" == 0 ]] || return 1
+        if systemctl is-active --quiet "$target" && curl -fsS --max-time 3 -o /dev/null "$ready_url"; then
+            (( ++good < 5 )) || return 0
+        else
+            good=0
+        fi
+    done
+    return 1
+}
+
+# Puts the checkout back on the commit it had, unless someone has moved it since.
+restore_checkout() {
+    [[ "$previous" != "$DEPLOY_REVISION" && "$(git -C "$workdir" rev-parse HEAD)" == "$DEPLOY_REVISION" ]] || return 1
+    git -C "$workdir" reset --quiet --keep "$previous" || return 1
+    if [[ -f "$log_dir/ruby-assets-manifest.json" && "$hook_id" == ruby ]]; then
+        cp -p "$log_dir/ruby-assets-manifest.json" "$workdir/public/assets/.manifest.json"
+    fi
+}
+
+if [[ "${WEBHOOK_CICD_CI_ONLY:-0}" == 1 ]]; then
+    wait_for_green_ci
+    printf 'CI is green for %s %s\n' "$hook_id" "$DEPLOY_REVISION"
+    exit 0
 fi
 
-log_file="/home/micu/apps/cicd/logs/$hook_id.log"
-mkdir -p "${log_file%/*}"
+log_dir=$root/home/micu/apps/cicd/logs
+log_file=$log_dir/$hook_id.log
+mkdir -p "$log_dir"
 exec > >(tee -a "$log_file") 2>&1
 
-printf '[%s] Deploy start: %s\n' "$(date --iso-8601=seconds)" "$hook_id"
+exec 9>"$log_dir/.$hook_id.lock"
+flock -n 9 || { printf 'Not deployed: another deployment of %s is running\n' "$hook_id" >&2; exit 75; }
 
-git -C "$workdir" pull --ff-only origin main
+stamp() { date --iso-8601=seconds; }
+finish() {
+    local code=$?
+    (( code == 0 )) || printf '[%s] Deploy FAILED: %s (exit %s)\n' "$(stamp)" "$hook_id" "$code"
+}
+trap finish EXIT
+printf '[%s] Deploy start: %s\n' "$(stamp)" "$hook_id"
+
+# Waits for green CI itself, with the copy that is already in production.
+if [[ "$hook_id" == brainfuck ]]; then
+    "$workdir/deploy/deploy.sh" 9>&-
+    exit 0
+fi
+
+wait_for_green_ci
+
+if [[ "$hook_id" == drogon-blog ]]; then
+    /usr/local/libexec/webhook-blog-deploy 9>&-
+    exit 0
+fi
+
+previous=$(git -C "$workdir" rev-parse HEAD)
+if [[ -n "$manual_paths" ]]; then
+    manual=$(git -C "$workdir" diff --name-only "$previous" "$DEPLOY_REVISION" | grep -E "$manual_paths" || true)
+    [[ -z "$manual" ]] || {
+        printf 'Not deployed: %s needs a manual step for:\n%s\n' "$DEPLOY_REVISION" "$manual" >&2; exit 1; }
+fi
+checkout_tested_revision
 
 case "$deploy_type" in
-    systemd)
-        sudo -n systemctl restart -- "$target"
-        systemctl is-active --quiet "$target"
+    project)
+        "$workdir/scripts/deploy.sh" --skip-pull 9>&-
+        ;;
+    release)
+        report_release "$(live_release 2>/dev/null || true)"
+        exit 0
         ;;
     docker)
-        docker compose --project-directory "$workdir" pull
-        docker compose --project-directory "$workdir" up -d
+        # Locally built/pinned image IDs must never be interpreted as registry names.
+        # Application updates must preserve the existing database and reviewed image pin.
+        compose=(docker compose --project-directory "$workdir")
+        "${compose[@]}" up -d --no-deps --no-build --pull never --wait --wait-timeout 120 "$target"
+        report_release "$(docker inspect "$("${compose[@]}" ps -q "$target")" \
+            --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')"
+        exit 0
+        ;;
+    restart)
+        live_file=$log_dir/$hook_id.live
+        live=$(cat "$live_file" 2>/dev/null || true)
+        if known_commit "$live" && [[ -z "$(runtime_changes "$live")" ]]; then
+            printf 'Nothing to restart: %s changes only documentation, tests or CI since %s\n' "$DEPLOY_REVISION" "$live"
+            exit 0
+        fi
+        if ! prepare; then
+            restore_checkout && printf 'The running service was left alone at %s\n' "$previous"
+            exit 1
+        fi
+        if ! restart_and_wait; then
+            printf '%s is not ready at %s\n' "$target" "$DEPLOY_REVISION" >&2
+            systemctl status --no-pager --lines=15 -- "$target" || true
+            if restore_checkout && restart_and_wait; then
+                printf 'Rolled back: %s is ready at %s\n' "$target" "$previous"
+            else
+                printf 'NO ROLLBACK: %s needs an operator now\n' "$target" >&2
+            fi
+            exit 1
+        fi
+        printf '%s\n' "$DEPLOY_REVISION" >"$live_file"
         ;;
 esac
 
-printf '[%s] Deploy OK: %s\n' "$(date --iso-8601=seconds)" "$hook_id"
+printf '[%s] Deploy OK: %s %s\n' "$(stamp)" "$hook_id" "$DEPLOY_REVISION"
