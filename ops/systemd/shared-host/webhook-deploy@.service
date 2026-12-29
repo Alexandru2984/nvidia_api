@@ -10,7 +10,8 @@ User=micu
 Group=micu
 WorkingDirectory=/home/micu
 ExecStart=/usr/local/libexec/webhook-cicd-deploy %i
-TimeoutStartSec=20min
+# Up to 36 minutes for CI, then the build of the project.
+TimeoutStartSec=60min
 UMask=0022
 
 NoNewPrivileges=yes

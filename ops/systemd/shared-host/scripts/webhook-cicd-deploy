@@ -71,8 +71,7 @@ if [[ "${WEBHOOK_CICD_CHECK_ONLY:-0}" == 1 ]]; then
         docker compose --project-directory "$workdir" --dry-run up -d \
             --no-deps --no-build --pull never "$target"
     elif [[ "$hook_id" == drogon-blog ]]; then
-        [[ -x /usr/local/libexec/webhook-blog-deploy ]]
-        [[ -x /usr/local/libexec/webhook-blog-runtime-check ]]
+        [[ -x "$workdir/scripts/deploy.sh" ]]
         test -r /home/micu/.local/share/drogon-blog/drogon-1.9.14/lib/cmake/Drogon/DrogonConfig.cmake
         test -r /home/micu/.local/share/drogon-blog/drogon-1.9.14/lib/cmake/Trantor/TrantorConfig.cmake
     fi
@@ -87,13 +86,27 @@ if [[ "${WEBHOOK_CICD_DRY_RUN:-0}" == 1 ]]; then
     exit 0
 fi
 
+# The last line of every run is "RESULT: ...". The alert for a failed unit carries the end of
+# its log, so the message that arrives says what is live and not only that something failed.
+# Exit codes: 0 the result is as planned, 65 refused because of the checkout, 75 not now, 1
+# failed. Nothing has changed after 65 and 75.
+outcome=
+again="sudo systemctl start webhook-deploy@$hook_id.service"
+stamp() { date --iso-8601=seconds; }
+finish() {
+    local code=$?
+    printf '[%s] RESULT: %s\n' "$(stamp)" "${outcome:-FAILED: $hook_id stopped with exit code $code. Check what is live}"
+}
+not_deployed() { outcome="NOT DEPLOYED: $2"; exit "$1"; }
+
 api() { curl -fsS --max-time 15 "https://api.github.com/repos/$1"; }
 
 # Prints success, failure or pending for one commit. Every workflow run must have
 # finished: a job that needs another one has no check run until that one ends, so
 # check runs alone can look green too early. Then every check run must be good,
-# including those of other apps. Network errors, partial pages, missing and
-# cancelled runs count as pending, so an unknown state is never deployed.
+# including those of other apps. Partial pages and missing runs count as pending. A
+# cancelled run is reported as such, but may still be started again. The command fails when
+# GitHub does not answer. Only success is ever deployed.
 ci_state() {
     local runs state
     runs=$(api "$1/actions/runs?head_sha=$2&per_page=100") || return 1
@@ -102,6 +115,8 @@ ci_state() {
         [.workflow_runs[] | select((.path // "") | startswith("dynamic/dependabot/") | not)]
         | group_by([.workflow_id, .event]) | map(max_by(.id) | .conclusion // "pending")
         | if any(. == "failure" or . == "timed_out" or . == "action_required" or . == "startup_failure") then "failure"
+          elif any(. == "pending") then "pending"
+          elif any(. == "cancelled") then "cancelled"
           elif any(. != "success" and . != "skipped" and . != "neutral") or all(. != "success") then "pending"
           else "success" end end' <<<"$runs") || return 1
     [[ "$state" == success ]] || { printf '%s\n' "$state"; return; }
@@ -112,7 +127,9 @@ ci_state() {
         [.check_runs[] | select(.app.slug != "github-actions" or (.check_suite.id | IN($current[])))
             | .conclusion // "pending"]
         | if any(. == "failure" or . == "timed_out" or . == "action_required" or . == "startup_failure") then "failure"
-          elif any(. == "pending" or . == "cancelled" or . == "stale") or all(. != "success") then "pending"
+          elif any(. == "pending") then "pending"
+          elif any(. == "cancelled") then "cancelled"
+          elif any(. == "stale") or all(. != "success") then "pending"
           else "success" end end'
 }
 
@@ -122,18 +139,21 @@ wait_for_green_ci() {
     local slug state=pending poll
     slug=$(git -C "$workdir" remote get-url origin | sed -E 's#^.*github\.com[:/]##; s#\.git$##')
     [[ "$slug" == Alexandru2984/* ]] || { printf 'Unexpected origin: %s\n' "$slug" >&2; exit 67; }
-    for ((poll = 0; poll < ${WEBHOOK_CICD_POLLS:-12}; poll++)); do
+    for ((poll = 0; poll < ${WEBHOOK_CICD_POLLS:-24}; poll++)); do
         ((poll == 0)) || sleep 90  # the anonymous API allows 60 requests an hour
-        git -C "$workdir" fetch --quiet origin main || continue
+        git -C "$workdir" fetch --quiet origin main || { state=unavailable; continue; }
         DEPLOY_REVISION=$(git -C "$workdir" rev-parse refs/remotes/origin/main)
-        state=$(ci_state "$slug" "$DEPLOY_REVISION") || state=pending
-        [[ "$state" == pending ]] || break
+        state=$(ci_state "$slug" "$DEPLOY_REVISION") || state=unavailable
+        [[ "$state" != success && "$state" != failure ]] || break
     done
-    [[ "$state" == success ]] || {
-        printf 'Not deployed: CI is %s for %s %s\n' "$state" "$slug" "${DEPLOY_REVISION:-unknown}" >&2
-        exit 1
-    }
     export DEPLOY_REVISION
+    case "$state" in
+        success) ;;
+        failure) not_deployed 1 "CI failed for $slug $DEPLOY_REVISION" ;;
+        cancelled) not_deployed 75 "CI was cancelled for $slug $DEPLOY_REVISION. Run it again, then: $again" ;;
+        unavailable) not_deployed 75 "GitHub did not give the CI state of $slug ${DEPLOY_REVISION:-}. Later run: $again" ;;
+        *) not_deployed 75 "CI is still running for $slug $DEPLOY_REVISION. When it is green run: $again" ;;
+    esac
 }
 
 # The service must run the tested commit and nothing else. A checkout on another
@@ -141,13 +161,12 @@ wait_for_green_ci() {
 checkout_tested_revision() {
     local branch
     branch=$(git -C "$workdir" branch --show-current)
-    [[ "$branch" == main ]] || {
-        printf 'Not deployed: %s is on branch %s\n' "$workdir" "${branch:-(detached)}" >&2; exit 1; }
-    [[ -z "$(git -C "$workdir" status --porcelain --untracked-files=no)" ]] || {
-        printf 'Not deployed: %s has local changes\n' "$workdir" >&2; exit 1; }
+    [[ "$branch" == main ]] || not_deployed 65 "$workdir is on branch ${branch:-(detached)}"
+    [[ -z "$(git -C "$workdir" status --porcelain --untracked-files=no)" ]] ||
+        not_deployed 65 "$workdir has local changes"
     git -C "$workdir" merge --ff-only --quiet "$DEPLOY_REVISION"
-    [[ "$(git -C "$workdir" rev-parse HEAD)" == "$DEPLOY_REVISION" ]] || {
-        printf 'Not deployed: %s has commits that are not on origin/main\n' "$workdir" >&2; exit 1; }
+    [[ "$(git -C "$workdir" rev-parse HEAD)" == "$DEPLOY_REVISION" ]] ||
+        not_deployed 65 "$workdir has commits that are not on origin/main"
 }
 
 # Lists the files changed since commit $1 that can reach a running service.
@@ -162,16 +181,14 @@ known_commit() { [[ -n "$1" ]] && git -C "$workdir" cat-file -e "$1^{commit}" 2>
 report_release() {
     local live=$1 waiting
     if ! known_commit "$live"; then
-        printf 'NOT RELEASED: %s is checked out, but the live release has no known commit. Publish with: %s\n' \
-            "$DEPLOY_REVISION" "$publish_with"
+        outcome="NOT RELEASED: $DEPLOY_REVISION is checked out, but the live release has no known commit. Publish with: $publish_with"
         return
     fi
     waiting=$(runtime_changes "$live" | grep -c . || true)
     if (( waiting == 0 )); then
-        printf 'Nothing to publish: the live release %s has every runtime change of %s\n' "$live" "$DEPLOY_REVISION"
+        outcome="ALREADY LIVE: release $live has every runtime change of $DEPLOY_REVISION"
     else
-        printf 'NOT RELEASED: %s is checked out, but %s is live. %s changed files wait. Publish with: %s\n' \
-            "$DEPLOY_REVISION" "$live" "$waiting" "$publish_with"
+        outcome="NOT RELEASED: $DEPLOY_REVISION is checked out, but $live is live. $waiting changed files wait. Publish with: $publish_with"
     fi
 }
 
@@ -211,6 +228,21 @@ restart_and_wait() {
     return 1
 }
 
+# Runs a script that a project keeps for its own deployments, and keeps its result: the script
+# knows whether it changed anything, was refused, or went back to the previous release.
+project_script() {
+    local code=0 last
+    "$@" 9>&- | tee "$log_dir/.$hook_id.last" || code=${PIPESTATUS[0]}
+    last=$(grep -o 'RESULT: .*' "$log_dir/.$hook_id.last" | tail -n 1 || true)
+    if (( code != 0 )); then
+        outcome=${last#RESULT: }
+        [[ -n "$outcome" ]] || outcome="FAILED: the script of $hook_id stopped with exit code $code. Check what is live"
+        exit "$code"
+    fi
+    outcome=${last#RESULT: }
+    [[ -n "$outcome" ]] || outcome="DEPLOYED: $hook_id runs ${DEPLOY_REVISION:-the revision that its script names above}"
+}
+
 # Puts the checkout back on the commit it had, unless someone has moved it since.
 restore_checkout() {
     [[ "$previous" != "$DEPLOY_REVISION" && "$(git -C "$workdir" rev-parse HEAD)" == "$DEPLOY_REVISION" ]] || return 1
@@ -221,8 +253,9 @@ restore_checkout() {
 }
 
 if [[ "${WEBHOOK_CICD_CI_ONLY:-0}" == 1 ]]; then
+    trap finish EXIT
     wait_for_green_ci
-    printf 'CI is green for %s %s\n' "$hook_id" "$DEPLOY_REVISION"
+    outcome="CI is green for $hook_id $DEPLOY_REVISION"
     exit 0
 fi
 
@@ -232,40 +265,35 @@ mkdir -p "$log_dir"
 exec > >(tee -a "$log_file") 2>&1
 
 exec 9>"$log_dir/.$hook_id.lock"
-flock -n 9 || { printf 'Not deployed: another deployment of %s is running\n' "$hook_id" >&2; exit 75; }
-
-stamp() { date --iso-8601=seconds; }
-finish() {
-    local code=$?
-    (( code == 0 )) || printf '[%s] Deploy FAILED: %s (exit %s)\n' "$(stamp)" "$hook_id" "$code"
-}
 trap finish EXIT
+flock -n 9 || not_deployed 75 "another deployment of $hook_id is running"
 printf '[%s] Deploy start: %s\n' "$(stamp)" "$hook_id"
 
 # Waits for green CI itself, with the copy that is already in production.
 if [[ "$hook_id" == brainfuck ]]; then
-    "$workdir/deploy/deploy.sh" 9>&-
+    project_script "$workdir/deploy/deploy.sh"
     exit 0
 fi
 
 wait_for_green_ci
 
+# Updates the checkout itself, after it has compared the migrations with the database.
 if [[ "$hook_id" == drogon-blog ]]; then
-    /usr/local/libexec/webhook-blog-deploy 9>&-
+    project_script "$workdir/scripts/deploy.sh"
     exit 0
 fi
 
 previous=$(git -C "$workdir" rev-parse HEAD)
 if [[ -n "$manual_paths" ]]; then
     manual=$(git -C "$workdir" diff --name-only "$previous" "$DEPLOY_REVISION" | grep -E "$manual_paths" || true)
-    [[ -z "$manual" ]] || {
-        printf 'Not deployed: %s needs a manual step for:\n%s\n' "$DEPLOY_REVISION" "$manual" >&2; exit 1; }
+    [[ -z "$manual" ]] || not_deployed 65 "$DEPLOY_REVISION needs a manual step for: ${manual//$'\n'/, }"
 fi
 checkout_tested_revision
 
 case "$deploy_type" in
     project)
-        "$workdir/scripts/deploy.sh" --skip-pull 9>&-
+        project_script "$workdir/scripts/deploy.sh" --skip-pull
+        exit 0
         ;;
     release)
         report_release "$(live_release 2>/dev/null || true)"
@@ -284,20 +312,20 @@ case "$deploy_type" in
         live_file=$log_dir/$hook_id.live
         live=$(cat "$live_file" 2>/dev/null || true)
         if known_commit "$live" && [[ -z "$(runtime_changes "$live")" ]]; then
-            printf 'Nothing to restart: %s changes only documentation, tests or CI since %s\n' "$DEPLOY_REVISION" "$live"
+            outcome="ALREADY LIVE: $DEPLOY_REVISION changes only documentation, tests or CI since $live"
             exit 0
         fi
         if ! prepare; then
-            restore_checkout && printf 'The running service was left alone at %s\n' "$previous"
-            exit 1
+            restore_checkout || true
+            not_deployed 1 "$DEPLOY_REVISION could not be prepared. $target was left alone at $previous"
         fi
         if ! restart_and_wait; then
             printf '%s is not ready at %s\n' "$target" "$DEPLOY_REVISION" >&2
             systemctl status --no-pager --lines=15 -- "$target" || true
             if restore_checkout && restart_and_wait; then
-                printf 'Rolled back: %s is ready at %s\n' "$target" "$previous"
+                outcome="ROLLED BACK: $DEPLOY_REVISION did not become ready. $target is ready at $previous"
             else
-                printf 'NO ROLLBACK: %s needs an operator now\n' "$target" >&2
+                outcome="DOWN: $DEPLOY_REVISION did not become ready and there was no rollback. $target needs an operator now"
             fi
             exit 1
         fi
@@ -305,4 +333,4 @@ case "$deploy_type" in
         ;;
 esac
 
-printf '[%s] Deploy OK: %s %s\n' "$(stamp)" "$hook_id" "$DEPLOY_REVISION"
+outcome="DEPLOYED: $hook_id runs $DEPLOY_REVISION"
