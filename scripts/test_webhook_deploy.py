@@ -28,6 +28,7 @@ WORKDIRS = {
     "pastebox": "home/micu/pastebox",
     "expense": "home/micu/expenseTracker_cs",
     "crystal": "home/micu/crystal",
+    "drogon-blog": "home/micu/drogon_blog",
 }
 
 # Each stand-in appends its arguments to $FAKE/calls and reads its behaviour from
@@ -155,12 +156,17 @@ class WebhookDeployTests(unittest.TestCase):
         path = self.fake / "calls"
         return sum(text in line for line in path.read_text().splitlines()) if path.exists() else 0
 
-    def assert_refused(self, reason: str) -> None:
+    def result(self) -> str:
+        """The last line, which also ends the alert, and the only one of its kind."""
+        lines = self.output.splitlines()
+        self.assertRegex(lines[-1], r"^\[\S+\] RESULT: ")
+        return lines[-1].split("RESULT: ", 1)[1]
+
+    def assert_refused(self, reason: str, code: int = 65) -> None:
         """Nothing changed, the unit fails (which sends the alert), and the log says why."""
-        self.assertNotEqual(self.deploy(), 0, self.output)
-        self.assertIn(reason, self.output)
-        self.assertIn("Deploy FAILED", self.output)
-        self.assertNotIn("Deploy OK", self.output)
+        self.assertEqual(self.deploy(), code, self.output)
+        self.assertTrue(self.result().startswith("NOT DEPLOYED: "), self.output)
+        self.assertIn(reason, self.result())
         self.assertEqual(self.head(), self.live)
         self.assertEqual(self.calls("restart --"), 0)
 
@@ -170,25 +176,32 @@ class WebhookDeployTests(unittest.TestCase):
         self.project("lisp")
         self.merged_on_github()
         self.ci("failure")
-        self.assert_refused("CI is failure")
+        self.assert_refused("CI failed for ", 1)
 
     def test_unavailable_ci_status_is_not_deployed(self):
         self.project("lisp")
         self.merged_on_github()
         self.flag("api_down")
-        self.assert_refused("CI is pending")
+        self.assert_refused("GitHub did not give the CI state", 75)
 
     def test_incomplete_ci_answer_is_not_deployed(self):
         self.project("lisp")
         self.merged_on_github()
         self.ci("success", total=2)
-        self.assert_refused("CI is pending")
+        self.assert_refused("CI is still running", 75)
 
     def test_unfinished_ci_is_not_deployed(self):
         self.project("lisp")
         self.merged_on_github()
         self.ci(None)
-        self.assert_refused("CI is pending")
+        self.assert_refused("CI is still running", 75)
+        self.assertIn("sudo systemctl start webhook-deploy@lisp.service", self.result())
+
+    def test_cancelled_ci_is_not_deployed(self):
+        self.project("lisp")
+        self.merged_on_github()
+        self.ci("cancelled")
+        self.assert_refused("CI was cancelled", 75)
 
     # The checkout
 
@@ -225,8 +238,7 @@ class WebhookDeployTests(unittest.TestCase):
         logs.mkdir(parents=True)
         with open(logs / ".lisp.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            self.assertEqual(self.deploy(), 75, self.output)
-        self.assertEqual(self.head(), self.live)
+            self.assert_refused("another deployment of lisp is running", 75)
 
     # Services that run from the checkout
 
@@ -234,7 +246,7 @@ class WebhookDeployTests(unittest.TestCase):
         self.project("lisp")
         merged = self.merged_on_github()
         self.assertEqual(self.deploy(), 0, self.output)
-        self.assertIn(f"Deploy OK: lisp {merged}", self.output)
+        self.assertEqual(self.result(), f"DEPLOYED: lisp runs {merged}")
         self.assertEqual(self.head(), merged)
         self.assertEqual(self.calls("restart --"), 1)
         self.assertGreaterEqual(self.calls("8093/healthz"), 5)
@@ -245,7 +257,7 @@ class WebhookDeployTests(unittest.TestCase):
         self.deploy()
         merged = self.merged_on_github("docs/guide.txt", "README.md", ".github/workflows/ci.yml")
         self.assertEqual(self.deploy(), 0, self.output)
-        self.assertIn("Nothing to restart", self.output)
+        self.assertTrue(self.result().startswith("ALREADY LIVE: "), self.output)
         self.assertEqual(self.head(), merged)
         self.assertEqual(self.calls("restart --"), 1)
 
@@ -253,8 +265,8 @@ class WebhookDeployTests(unittest.TestCase):
         self.project("lisp")
         self.flag(f"start_fails@{self.merged_on_github()}")
         self.assertEqual(self.deploy(), 1)
-        self.assertIn(f"Rolled back: lisp-canary.service is ready at {self.live}", self.output)
-        self.assertNotIn("Deploy OK", self.output)
+        self.assertTrue(self.result().startswith("ROLLED BACK: "), self.output)
+        self.assertTrue(self.result().endswith(f"lisp-canary.service is ready at {self.live}"), self.output)
         self.assertEqual(self.head(), self.live)
         self.assertEqual(self.calls("restart --"), 2)
 
@@ -262,14 +274,14 @@ class WebhookDeployTests(unittest.TestCase):
         self.project("lisp")
         self.flag(f"not_ready@{self.merged_on_github()}")
         self.assertEqual(self.deploy(), 1)
-        self.assertIn("Rolled back", self.output)
+        self.assertTrue(self.result().startswith("ROLLED BACK: "), self.output)
         self.assertEqual(self.head(), self.live)
 
     def test_service_that_dies_and_restarts_is_rolled_back(self):
         self.project("lisp")
         self.flag(f"restarts@{self.merged_on_github()}", "2")
         self.assertEqual(self.deploy(), 1)
-        self.assertIn("Rolled back", self.output)
+        self.assertTrue(self.result().startswith("ROLLED BACK: "), self.output)
         self.assertEqual(self.head(), self.live)
 
     def test_failed_rollback_asks_for_an_operator(self):
@@ -277,7 +289,7 @@ class WebhookDeployTests(unittest.TestCase):
         self.flag(f"not_ready@{self.merged_on_github()}")
         self.flag(f"not_ready@{self.live}")
         self.assertEqual(self.deploy(), 1)
-        self.assertIn("NO ROLLBACK", self.output)
+        self.assertTrue(self.result().startswith("DOWN: "), self.output)
 
     def test_next_good_commit_recovers(self):
         self.project("lisp")
@@ -291,13 +303,13 @@ class WebhookDeployTests(unittest.TestCase):
         self.project("ruby")
         self.merged_on_github()
         self.flag("bundle_fails")
-        self.assert_refused("left alone")
+        self.assert_refused("left alone", 1)
 
     def test_failed_asset_build_keeps_the_running_release(self):
         self.project("ruby")
         self.merged_on_github()
         self.flag("assets_fail")
-        self.assert_refused("left alone")
+        self.assert_refused("left alone", 1)
 
     def test_gems_and_assets_are_ready_before_the_restart(self):
         self.project("ruby")
@@ -334,13 +346,12 @@ class WebhookDeployTests(unittest.TestCase):
         merged = self.merged_on_github()
         self.assertEqual(self.deploy(), 0, self.output)
         self.assertIn(
-            f"NOT RELEASED: {merged} is checked out, but {self.live} is live. 1 changed files wait", self.output)
-        self.assertNotIn("Deploy OK", self.output)
+            f"NOT RELEASED: {merged} is checked out, but {self.live} is live. 1 changed files wait", self.result())
         self.assertEqual(self.calls("restart --"), 0)
 
         (release / "REVISION.json").write_text(json.dumps({"revision": merged}))
         self.assertEqual(self.deploy(), 0, self.output)
-        self.assertIn("Nothing to publish", self.output)
+        self.assertTrue(self.result().startswith("ALREADY LIVE: "), self.output)
 
     def test_release_named_after_its_commit_is_recognised(self):
         self.project("micu-market")
@@ -349,46 +360,67 @@ class WebhookDeployTests(unittest.TestCase):
         (self.root / "opt/micu-market/current").symlink_to(release)
         self.merged_on_github("README.md")
         self.assertEqual(self.deploy(), 0, self.output)
-        self.assertIn("Nothing to publish", self.output)
+        self.assertTrue(self.result().startswith("ALREADY LIVE: "), self.output)
 
     def test_missing_release_is_not_reported_as_live(self):
         self.project("pixel-art")
         self.merged_on_github()
         self.assertEqual(self.deploy(), 0, self.output)
-        self.assertIn("NOT RELEASED", self.output)
+        self.assertTrue(self.result().startswith("NOT RELEASED: "), self.output)
 
     def test_release_without_a_recorded_commit_is_not_reported_as_live(self):
         self.project("pastebox")
         self.merged_on_github()
         self.assertEqual(self.deploy(), 0, self.output)
-        self.assertIn("NOT RELEASED", self.output)
+        self.assertTrue(self.result().startswith("NOT RELEASED: "), self.output)
 
     def test_unhealthy_container_fails_the_deployment(self):
         self.project("expense")
         self.merged_on_github()
         self.flag("container_unhealthy")
         self.assertNotEqual(self.deploy(), 0)
-        self.assertIn("Deploy FAILED", self.output)
+        self.assertTrue(self.result().startswith("FAILED: "), self.output)
 
     def test_old_image_is_not_reported_as_the_new_commit(self):
         self.project("expense")
         self.merged_on_github()
         self.flag("image_revision", self.live)
         self.assertEqual(self.deploy(), 0, self.output)
-        self.assertIn("NOT RELEASED", self.output)
+        self.assertTrue(self.result().startswith("NOT RELEASED: "), self.output)
         self.assertEqual(self.calls("--wait"), 1)
 
     # Projects with their own script, and the alert
 
-    def test_failed_project_script_fails_the_deployment(self):
-        self.project("crystal")
-        self.commit("scripts/deploy.sh", "#!/usr/bin/env bash\nexit 3\n")
+    def project_script(self, hook: str, lines: str) -> str:
+        self.project(hook)
+        self.commit("scripts/deploy.sh", "#!/usr/bin/env bash\n" + lines)
         (self.work / "scripts/deploy.sh").chmod(0o755)
-        self.commit("note.txt", "x")
+        self.live = self.commit("note.txt", "x")
         self.publish()
+        return self.live
+
+    def test_project_script_without_a_result(self):
+        revision = self.project_script("crystal", '[[ ! -e "$FAKE/script_fails" ]] || exit 3\n')
+        self.assertEqual(self.deploy(), 0, self.output)
+        self.assertEqual(self.result(), f"DEPLOYED: crystal runs {revision}")
+        self.flag("script_fails")
         self.assertEqual(self.deploy(), 3, self.output)
-        self.assertIn("Deploy FAILED: crystal (exit 3)", self.output)
-        self.assertNotIn("Deploy OK", self.output)
+        self.assertTrue(self.result().startswith("FAILED: the script of crystal stopped with exit code 3"))
+
+    def test_the_result_of_the_blog_script_is_kept(self):
+        """The script checks migrations before it moves the checkout, so the checkout stays."""
+        revision = self.project_script(
+            "drogon-blog", 'echo "$DEPLOY_REVISION" >"$FAKE/asked"\ncat "$FAKE/script_output"\nexit "$(cat "$FAKE/script_code")"\n')
+        merged = self.merged_on_github()
+        for code, text in ((0, f"DEPLOYED {merged}"), (75, "NOT DEPLOYED: another deployment is running"),
+                           (65, "NOT DEPLOYED: a migration needs a person"), (1, f"ROLLED BACK to {revision}")):
+            with self.subTest(code=code):
+                self.flag("script_output", f"building\n[now] RESULT: {text}\n")
+                self.flag("script_code", str(code))
+                self.assertEqual(self.deploy(), code, self.output)
+                self.assertEqual(self.result(), text)
+                self.assertEqual((self.fake / "asked").read_text().strip(), merged)
+                self.assertEqual(self.head(), revision)
 
     def test_unit_alerts_the_owner_when_a_deployment_fails(self):
         unit = (SHARED / "webhook-deploy@.service").read_text()

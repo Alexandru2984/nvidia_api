@@ -159,11 +159,23 @@ commit and continues by target type:
 | `restart` | lisp, lua, ruby | Installs gems and assets (ruby), restarts, and waits for a stable health check. A failure restores the previous commit. |
 | `release` | cobol, nvidia, pastebox, taskmanager, pixel-art, micu-market | Never restarts. The service runs a release that an operator builds, and the log says `NOT RELEASED` when that release lacks the new commit. |
 | `docker` | expense, pcep | Applies compose changes to the pinned image and waits until it is healthy. New images are built by hand, with the same `NOT RELEASED` line. |
-| `project` | brainfuck, code-forest, crystal, drogon-blog | Runs the project's own script, which verifies the new version before or after activation. |
+| `project` | brainfuck, code-forest, crystal, drogon-blog | Runs the project's own script, which verifies the new version before or after activation. The script of drogon-blog also applies ordinary migrations and updates the checkout itself. |
 
-`Deploy OK` therefore means that the named commit answers its health check. Every
-failure ends the unit with an error, which sends an alert through
-`swift-vapor-alert@.service`. A commit that changes only documentation, tests or
+Every run ends with one line in the log of the target, `RESULT: ...`:
+
+| Result | Exit code | Meaning |
+| --- | --- | --- |
+| `DEPLOYED` | 0 | The named commit runs and passed the checks of its type |
+| `ALREADY LIVE` | 0 | The commit changes nothing that runs |
+| `NOT RELEASED` | 0 | The checkout is updated, the service still runs the named older release |
+| `NOT DEPLOYED` | 1, 65 or 75 | Nothing changed: CI or the preparation failed (1), the checkout or a migration needs a person (65), or CI is unfinished, cancelled or unknown, or another deployment is running (75) |
+| `ROLLED BACK` | 1 | The new commit was started, failed, and the named older one runs again |
+| `FAILED`, `DOWN` | other | The line says what is known about the service |
+
+After exit code 75 nothing tries again by itself: run the command in the result line. An
+exit code other than 0 fails the unit, which sends an alert through
+`swift-vapor-alert@.service`. The alert carries the end of the log, so it ends with the
+same line. A script of a project can print its own `RESULT:` line, which is then used. A commit that changes only documentation, tests or
 CI does not restart a `restart` target.
 
 A restart cannot apply a change under `db/` (ruby) or in `deps.lock.json` (lisp),
