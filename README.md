@@ -437,6 +437,10 @@ NVIDIA retires NIM models regularly and `/v1/models` is unreliable in both direc
   runs a credential-free verifier from the manifest-checked backend with the
   hash-locked Python environment, so detection does not wait for a user to open
   the model picker.
+- Every vision model that answers text also gets one request with a small image.
+  If that fails twice, the signed status lists the model in `vision_unavailable`
+  and the app offers it as text-only until a later probe succeeds. Unlike text,
+  there is no grace period: the model stays usable without images.
 - Definitive endpoint failures (`404/410`) and payload-contract rejection
   (`400/422`) mark a model unavailable. Authentication/entitlement failures,
   throttling, timeouts, network/protocol errors, ambiguous 4xx and provider 5xx responses

@@ -19,7 +19,7 @@ PNG = bytes.fromhex(
     '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489'
 )
 VISION_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b'
-SAFETY_MODEL = 'nvidia/llama-3.1-nemotron-safety-guard-8b-v3'
+SPECIALIZED_MODEL = 'nvidia/ising-calibration-1.5-31b'
 ASSISTANT_MODEL = 'nvidia/nemotron-3.5-bolt-e4b'
 
 
@@ -81,7 +81,7 @@ def test_catalog_exposes_conservative_capabilities():
 
 @patch('chat.views.unavailable_model_ids')
 def test_models_endpoint_prefers_assistant_over_specialized_model(mock_down, auth_client):
-    mock_down.return_value = MODEL_IDS - {SAFETY_MODEL, ASSISTANT_MODEL}
+    mock_down.return_value = MODEL_IDS - {SPECIALIZED_MODEL, ASSISTANT_MODEL}
 
     response = auth_client.get('/api/models/')
 
@@ -90,8 +90,8 @@ def test_models_endpoint_prefers_assistant_over_specialized_model(mock_down, aut
     assert body['default'] == ASSISTANT_MODEL
     assert body['attachment_limits']['max_files_per_message'] > 0
     returned = {model['id']: model for model in body['models']}
-    assert returned[SAFETY_MODEL]['purpose'] == 'safety'
-    assert returned[SAFETY_MODEL]['recommended'] is False
+    assert returned[SPECIALIZED_MODEL]['purpose'] == 'specialized'
+    assert returned[SPECIALIZED_MODEL]['recommended'] is False
     assert returned[ASSISTANT_MODEL]['purpose'] == 'assistant'
     assert 'capabilities' in returned[ASSISTANT_MODEL]
     assert returned[ASSISTANT_MODEL]['generation']['temperature']['max'] == 1.0
