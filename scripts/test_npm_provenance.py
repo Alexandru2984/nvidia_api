@@ -359,7 +359,7 @@ class NpmProvenanceTests(unittest.TestCase):
         locked = {package.path: package for package in packages}
         policy = provenance.parse_policy(POLICY)
         self.assertEqual(len(packages), 276)
-        self.assertEqual(len(policy), 63)
+        self.assertEqual(len(policy), 65)
         for entry in policy:
             package = locked[entry.location]
             self.assertEqual(
