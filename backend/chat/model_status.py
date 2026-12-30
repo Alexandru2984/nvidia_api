@@ -417,6 +417,13 @@ def _validated_status(value) -> dict:
     if image_results:
         cleaned['image_results'] = image_results
 
+    raw_vision_unavailable = value.get('vision_unavailable')
+    if isinstance(raw_vision_unavailable, list):
+        cleaned['vision_unavailable'] = sorted({
+            model_id for model_id in raw_vision_unavailable
+            if isinstance(model_id, str) and model_id in chat_ids
+        })
+
     discovered = _validate_discovered(value.get('discovered'))
     if discovered:
         cleaned['discovered'] = discovered
@@ -512,6 +519,7 @@ def write_status(
     *,
     image_unavailable=None,
     image_results=None,
+    vision_unavailable=None,
     discovered=None,
     schema_version=None,
 ):
@@ -524,6 +532,8 @@ def write_status(
         payload['image_unavailable'] = sorted(image_unavailable)
     if image_results:
         payload['image_results'] = image_results
+    if vision_unavailable is not None:
+        payload['vision_unavailable'] = sorted(vision_unavailable)
     if discovered:
         payload['discovered'] = discovered
     payload = _validated_status(payload)

@@ -102,20 +102,19 @@ NVIDIA_MODELS = [
         'license_notes': 'NVIDIA Open Model License; audio/video inputs are not enabled in this app.',
     },
     {
-        'id': 'mistralai/mistral-large-4-1t-a52b',
-        'name': 'Mistral Large 4 1T A52B',
-        'vendor': 'Mistral AI',
-        'family': 'Mistral Large 4',
-        'description': '1T-total / 52B-active granular multimodal MoE for reasoning, coding, and visual analysis.',
+        'id': 'qwen/qwen4-35b-a3b',
+        'name': 'Qwen4 35B A3B',
+        'vendor': 'Alibaba Qwen',
+        'family': 'Qwen4',
+        'description': 'Fast 35B/3B-active multimodal MoE for chat, coding, reasoning, and visual understanding.',
         'context': 1_048_576,
         'purpose': 'assistant',
         'supports_top_p': True,
         'supports_reasoning': True,
-        'reasoning_control_mode': 'effort',
-        'supported_reasoning_efforts': ['low', 'medium', 'high'],
-        'provider_docs_url': 'https://build.nvidia.com/mistralai/mistral-large-4-1t-a52b',
+        'reasoning_control_mode': 'toggle',
+        'provider_docs_url': 'https://build.nvidia.com/qwen/qwen4-35b-a3b',
         'entitlement_status': 'evaluation_only',
-        'license_notes': 'Mistral AI model license; verify commercial terms before production use.',
+        'license_notes': 'Apache License 2.0; hosted NIM API governed by the NVIDIA API Trial Terms of Service.',
     },
     {
         'id': 'moonshotai/kimi-k3.1-pro',
@@ -147,6 +146,22 @@ NVIDIA_MODELS = [
         'provider_docs_url': 'https://build.nvidia.com/poolside/laguna-xs-2.1',
         'entitlement_status': 'evaluation_only',
         'license_notes': 'Poolside model terms; personal NIM key is evaluation-scoped.',
+    },
+    {
+        'id': 'thinkingmachines/inkling-2-mini',
+        'name': 'Inkling 2 Mini',
+        'vendor': 'Thinking Machines',
+        'family': 'Inkling 2',
+        'description': 'Compact low-latency multimodal reasoning assistant with 1M context window.',
+        'context': 1_048_576,
+        'purpose': 'assistant',
+        'supports_top_p': True,
+        'supports_reasoning': True,
+        'reasoning_control_mode': 'effort',
+        'supported_reasoning_efforts': ['low', 'medium', 'high'],
+        'provider_docs_url': 'https://build.nvidia.com/thinkingmachines/inkling-2-mini',
+        'entitlement_status': 'evaluation_only',
+        'license_notes': 'Apache License 2.0 and the Thinking Machines acceptable use policy.',
     },
     {
         'id': 'thinkingmachines/inkling-2-small',
@@ -209,21 +224,6 @@ NVIDIA_MODELS = [
         'provider_docs_url': 'https://build.nvidia.com/nvidia/riva-translate-4b-instruct-v2',
         'entitlement_status': 'evaluation_only',
         'license_notes': 'NVIDIA Riva NIM evaluation terms; conservative 4096-token output ceiling.',
-    },
-    {
-        'id': 'nvidia/llama-3.1-nemotron-safety-guard-8b-v3',
-        'name': 'Llama 3.1 Nemotron Safety Guard 8B V3',
-        'vendor': 'NVIDIA',
-        'family': 'NemoGuard',
-        'description': 'Multilingual safety and moderation classifier for LLM conversations.',
-        'context': 128_000,
-        'purpose': 'safety',
-        'supports_top_p': False,
-        'supports_reasoning': False,
-        'reasoning_control_mode': 'none',
-        'provider_docs_url': 'https://build.nvidia.com/nvidia/llama-3.1-nemotron-safety-guard-8b-v3',
-        'entitlement_status': 'evaluation_only',
-        'license_notes': 'Specialized moderation classifier, not a general-purpose assistant.',
     },
     {
         'id': 'nvidia/ising-calibration-1.5-31b',
@@ -419,6 +419,30 @@ RETIRED_HISTORICAL_CHAT_MODELS = [
         'initial_operational_status': 'not_found',
         'retirement_reason': 'Hosted NVIDIA function unavailable for this account (HTTP 404).',
     },
+    {
+        'id': 'mistralai/mistral-large-4-1t-a52b',
+        'name': 'Mistral Large 4 1T A52B',
+        'vendor': 'Mistral AI',
+        'family': 'Mistral Large 4',
+        'description': 'Retired granular multimodal MoE for reasoning, coding, and visual analysis.',
+        'context': 1_048_576,
+        'purpose': 'assistant',
+        'vision': True,
+        'eol_at': '2026-12-15T09:00:00Z',
+        'retirement_reason': 'NVIDIA endpoint reached end of life (HTTP 410).',
+    },
+    {
+        'id': 'nvidia/llama-3.1-nemotron-safety-guard-8b-v3',
+        'name': 'Llama 3.1 Nemotron Safety Guard 8B V3',
+        'vendor': 'NVIDIA',
+        'family': 'NemoGuard',
+        'description': 'Unavailable text safety classifier (HTTP 404 on hosted account).',
+        'context': 128_000,
+        'purpose': 'safety',
+        'eol_at': None,
+        'initial_operational_status': 'not_found',
+        'retirement_reason': 'Hosted NVIDIA function unavailable for this account (HTTP 404).',
+    },
 ]
 
 DEFAULT_MODEL_ID = 'nvidia/nemotron-3.5-lightning-30b-a3b'
@@ -429,12 +453,13 @@ MODEL_IDS = {model['id'] for model in NVIDIA_MODELS}
 # conservative: a model is image-capable only after its NVIDIA endpoint/model
 # card documents OpenAI-compatible image_url input.
 MODEL_IMAGE_CAPABILITIES = {
-    'mistralai/mistral-large-4-1t-a52b',
     'moonshotai/kimi-k3.1-pro',
     'nvidia/ising-calibration-1.5-31b',
     'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
     'nvidia/nemotron-3.5-super-vl-120b-a12b',
+    'qwen/qwen4-35b-a3b',
     'stepfun-ai/step-5-preview',
+    'thinkingmachines/inkling-2-mini',
     'z-ai/glm-5.3-flash',
 }
 VISION_MODEL_IDS = frozenset(MODEL_IMAGE_CAPABILITIES)
@@ -458,9 +483,6 @@ MODEL_IMAGE_OVERRIDES = {
     },
 }
 
-SAFETY_MODEL_IDS = {
-    'nvidia/llama-3.1-nemotron-safety-guard-8b-v3',
-}
 TRANSLATION_MODEL_IDS = {'nvidia/riva-translate-4b-instruct-v2'}
 CODING_MODEL_IDS = {
     'moonshotai/kimi-k3.1-pro',
@@ -481,8 +503,6 @@ SPECIALIZED_MODEL_IDS = {'nvidia/ising-calibration-1.5-31b'}
 def _purpose_for(model_id, explicit=None):
     if explicit:
         return explicit
-    if model_id in SAFETY_MODEL_IDS:
-        return 'safety'
     if model_id in TRANSLATION_MODEL_IDS:
         return 'translation'
     if model_id in CODING_MODEL_IDS:
@@ -563,7 +583,6 @@ def best_for_purpose(purpose, *, supports_vision=False, supports_reasoning=False
 
 _CLASSIFIED_MODEL_IDS = (
     MODEL_IMAGE_CAPABILITIES
-    | SAFETY_MODEL_IDS
     | TRANSLATION_MODEL_IDS
     | CODING_MODEL_IDS
     | REASONING_MODEL_IDS

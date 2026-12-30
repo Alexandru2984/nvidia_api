@@ -151,7 +151,9 @@ class TestDynamicCatalogAndMigration:
         assert 'nvidia/nemotron-3.5-super-vl-120b-a12b' in active_chat
         assert 'nvidia/nemotron-3.5-bolt-e4b' in active_chat
         assert 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' in active_chat
-        assert 'mistralai/mistral-large-4-1t-a52b' in active_chat
+        assert 'qwen/qwen4-35b-a3b' in active_chat
+        assert 'thinkingmachines/inkling-2-mini' in active_chat
+        assert 'mistralai/mistral-large-4-1t-a52b' not in active_chat
         assert 'moonshotai/kimi-k3.1-pro' in active_chat
         assert 'thinkingmachines/inkling-2-small' in active_chat
         assert 'stepfun-ai/step-5-preview' in active_chat
@@ -180,6 +182,47 @@ class TestDynamicCatalogAndMigration:
         retired = AIModel.objects.get(model_id='nvidia/nemotron-3-super-120b-a12b')
         assert retired.lifecycle_status == AIModel.LIFECYCLE_ARCHIVED
         assert retired.eol_at is not None
+
+    def test_catalog_refresh_matches_the_seeded_catalog_and_can_be_reverted(self):
+        migration = import_module('chat.migrations.0037_refresh_model_catalog')
+        fields = [
+            f.name for f in AIModel._meta.fields
+            if f.name not in {'id', 'sort_order', 'created_at', 'updated_at'}
+            and not f.name.endswith(('discovered_at', 'probed_at', 'probe_at'))
+        ]
+        approved = ['qwen/qwen4-35b-a3b', 'thinkingmachines/inkling-2-mini']
+        seeded = {
+            row['model_id']: row
+            for row in AIModel.objects.filter(model_id__in=approved).values(*fields)
+        }
+
+        # An existing database holds these two only as discovered, unreviewed rows.
+        AIModel.objects.filter(model_id__in=approved).delete()
+        for model_id in approved:
+            AIModel.objects.create(
+                model_id=model_id, display_name=model_id,
+                lifecycle_status=AIModel.LIFECYCLE_PENDING,
+                approval_state=AIModel.APPROVAL_PENDING, is_visible=False,
+            )
+        retired = AIModel.objects.filter(model_id__in=set(migration.CHANGES) - set(approved))
+        assert retired.count() == 2
+        retired.update(lifecycle_status=AIModel.LIFECYCLE_ACTIVE, is_visible=True)
+
+        migration.refresh(apps, None)
+        for row in AIModel.objects.filter(model_id__in=approved):
+            row.full_clean()
+        assert {
+            row['model_id']: row
+            for row in AIModel.objects.filter(model_id__in=approved).values(*fields)
+        } == seeded
+        assert not retired.filter(is_visible=True).exists()
+        assert ModelAvailabilityEvent.objects.filter(event_type='lifecycle_change').count() == 4
+        migration.refresh(apps, None)
+        assert ModelAvailabilityEvent.objects.filter(event_type='lifecycle_change').count() == 4
+
+        migration.restore(apps, None)
+        assert not AIModel.objects.filter(model_id__in=approved, is_visible=True).exists()
+        assert retired.filter(is_visible=True).count() == 2
 
     def test_seed_bootstrap_is_idempotent_and_preserves_unknown_historical_model(self, user):
         Conversation.objects.create(

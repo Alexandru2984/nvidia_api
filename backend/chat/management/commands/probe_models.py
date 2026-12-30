@@ -33,6 +33,7 @@ from chat.models_catalog import (
     MODEL_IDS,
     RETIRED_HISTORICAL_CHAT_MODELS,
     RETIRED_IMAGE_GEN_MODELS,
+    VISION_MODEL_IDS,
 )
 from chat.nvidia_client import (
     ProviderJSONError,
@@ -51,6 +52,18 @@ from chat.providers import (
 
 DEFINITIVE_UNAVAILABLE_OUTCOMES = frozenset({'retired', 'rejected'})
 INCONCLUSIVE_HIDE_THRESHOLD = 3
+# A plain red 128x128 PNG, sent the same way as a user's attachment.
+IMAGE_PROBE_PNG = (
+    'iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAAAxElEQVR42u3RMQ0AAAjAsPk3'
+    'DTLgaDIFa1M6zAIAAAQAgAAAEAAAAgBAAAAIAAABACAAAAQAgAAAEAAAAgBAAAAIAAABACAA'
+    'AAQAgAAAEAAAAgBAAAAIAAABACAAAAQAgAAAEAAAAgBAAAAIAAABAADAAgAABACAAAAQAAAC'
+    'AEAAAAgAAAEAIAAABACAAAAQAAACAEAAAAgAAAEAIAAABACAAAAQAAACAEAAAAgAAAEAIAAA'
+    'BACAAAAQAAACAEAAAAjAixYgaMOy89oM6gAAAABJRU5ErkJggg=='
+)
+IMAGE_PROBE_CONTENT = [
+    {'type': 'text', 'text': 'Reply OK.'},
+    {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{IMAGE_PROBE_PNG}'}},
+]
 security_log = logging.getLogger('security')
 
 
@@ -116,11 +129,11 @@ class Command(BaseCommand):
         parser.add_argument('--skip-images', action='store_true', help='Skip image generation model probes.')
         parser.add_argument('--include-retired', action='store_true', help='Re-probe models already marked retired with EOL.')
 
-    def _probe(self, model_id, timeout):
+    def _probe(self, model_id, timeout, content='Reply OK.'):
         headers = chat_completion_headers(settings.NVIDIA_API_KEY)
         payload = chat_completion_payload(
             model_id,
-            [{'role': 'user', 'content': 'Reply OK.'}],
+            [{'role': 'user', 'content': content}],
             max_tokens=1,
             temperature=0.7,
         )
@@ -214,6 +227,31 @@ class Command(BaseCommand):
         except ProviderStreamError:
             return 'protocol_error'
         return 'available' if saw_event and saw_usage and saw_done else 'protocol_error'
+
+    def _probe_all(self, model_ids, timeout, workers, backoff, content='Reply OK.'):
+        """Probe models concurrently and retry the failed ones once.
+
+        Serverless NIMs cold-start slowly. Explicit authorization and entitlement
+        failures are not retried.
+        """
+        results = {}
+        pending = model_ids
+        for attempt in (1, 2):
+            if not pending:
+                break
+            if attempt == 2 and backoff > 0:
+                time.sleep(backoff)
+            with concurrent.futures.ThreadPoolExecutor(min(workers, len(pending))) as ex:
+                for mid, outcome in ex.map(lambda m: self._probe(m, timeout, content), pending):
+                    outcome['attempts'] = attempt
+                    results[mid] = outcome
+            pending = [
+                m for m in pending
+                if results[m]['outcome'] not in {
+                    'available', 'authorization_error', 'entitlement_error',
+                }
+            ]
+        return results
 
     def _acquire_lock(self, dry):
         if dry:
@@ -317,27 +355,18 @@ class Command(BaseCommand):
             else:
                 to_probe.append(mid)
 
-        if to_probe:
-            with concurrent.futures.ThreadPoolExecutor(min(workers, len(to_probe))) as ex:
-                for mid, outcome in ex.map(lambda m: self._probe(m, timeout), to_probe):
-                    results[mid] = outcome
-
-        # Retry incomplete/failed models once — serverless NIMs cold-start slowly.
-        # Skip retry on explicit authorization/entitlement failures or skipped EOL rows.
-        flaky = [
-            m for m in to_probe
-            if results[m]['outcome'] not in {'available', 'authorization_error', 'entitlement_error'}
-        ]
-        if flaky:
-            if backoff > 0:
-                time.sleep(backoff)
-            with concurrent.futures.ThreadPoolExecutor(min(workers, len(flaky))) as ex:
-                for mid, outcome in ex.map(lambda m: self._probe(m, timeout), flaky):
-                    outcome['attempts'] = 2
-                    results[mid] = outcome
+        results.update(self._probe_all(to_probe, timeout, workers, backoff))
 
         results = annotate_inconclusive_streaks(results, previous_status, results_key='results')
         unavailable = resolve_unavailable(results, previous_status, unavailable_key='unavailable')
+
+        # Text can keep working while a provider's image screening is down.
+        vision_ids = sorted(m for m in VISION_MODEL_IDS if results[m]['outcome'] == 'available')
+        vision_results = self._probe_all(vision_ids, timeout, workers, backoff, IMAGE_PROBE_CONTENT)
+        vision_unavailable = sorted(
+            m for m in VISION_MODEL_IDS
+            if vision_results.get(m, results[m])['outcome'] != 'available'
+        )
 
         image_results = None
         image_unavailable = None
@@ -370,6 +399,9 @@ class Command(BaseCommand):
         ok = len(ids) - len(unavailable)
         for m in unavailable:
             self.stdout.write(f"  DOWN ({results[m]['outcome']}): {m}")
+        for m, result in vision_results.items():
+            if result['outcome'] != 'available':
+                self.stdout.write(f"  TEXT ONLY ({result['outcome']}): {m}")
         summary = f'{ok}/{len(ids)} models available; {len(unavailable)} marked unavailable.'
         if inconclusive:
             summary += f' {len(inconclusive)} probe results were inconclusive.'
@@ -396,6 +428,7 @@ class Command(BaseCommand):
             results=results,
             image_unavailable=image_unavailable,
             image_results=image_results,
+            vision_unavailable=vision_unavailable,
             discovered=discovered,
             schema_version=CURRENT_SCHEMA_VERSION,
         )

@@ -12,13 +12,14 @@ import pytest
 import requests
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.utils import timezone
 
 from chat.management.commands.probe_models import Command
 from chat import model_status
 from chat.model_status import get_status, write_status
-from chat.models_catalog import DEFAULT_MODEL_ID, MODEL_IDS
+from chat.models_catalog import DEFAULT_MODEL_ID, MODEL_IDS, VISION_MODEL_IDS
 
 
 @pytest.fixture
@@ -545,6 +546,56 @@ class TestProbeCommand:
         data = json.loads(open(status_file).read())
         assert DEFAULT_MODEL_ID in data['unavailable']
         assert data['results'][DEFAULT_MODEL_ID]['outcome'] == 'network_error'
+
+    @mock.patch('chat.management.commands.probe_models.requests.post')
+    def test_failed_image_probe_keeps_the_model_as_text_only_until_it_recovers(
+        self, m_post, status_file, signing_keys, auth_client,
+    ):
+        vision_model = 'nvidia/nemotron-3.5-super-vl-120b-a12b'
+        down_model = 'z-ai/glm-5.3-flash'
+        images_work = False
+        image_calls = []
+
+        def fake_post(url, json=None, **kwargs):
+            content = json['messages'][0]['content']
+            if json['model'] == down_model:
+                raise requests.ReadTimeout
+            if isinstance(content, list):
+                image_calls.append(json['model'])
+                assert content[1]['image_url']['url'].startswith('data:image/png;base64,')
+                if json['model'] == vision_model and not images_work:
+                    return healthy_probe_response(503)
+            return healthy_probe_response()
+
+        def listed():
+            models = auth_client.get('/api/models/').json()['models']
+            return next(m for m in models if m['id'] == vision_model)
+
+        def upload():
+            header = bytes.fromhex(
+                '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489'
+            )
+            return auth_client.post('/api/attachments/upload/', {
+                'file': SimpleUploadedFile('a.png', header, content_type='image/png'),
+                'model_id': vision_model,
+            }, format='multipart')
+
+        m_post.side_effect = fake_post
+        call_command('probe_models')
+        status = get_status()
+        assert status['vision_unavailable'] == sorted([vision_model, down_model])
+        assert vision_model not in status['unavailable']
+        assert image_calls.count(vision_model) == 2
+        assert set(image_calls) == VISION_MODEL_IDS - {down_model}
+        assert listed()['vision'] is False
+        assert listed()['capabilities']['max_images'] == 0
+        assert upload().json()['code'] == 'images_not_supported'
+
+        images_work = True
+        call_command('probe_models')
+        assert get_status()['vision_unavailable'] == [down_model]
+        assert listed()['vision'] is True
+        assert upload().status_code == 201
 
     @mock.patch('chat.management.commands.probe_models.requests.post')
     def test_dry_run_writes_nothing(self, m_post, status_file):

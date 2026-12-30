@@ -126,8 +126,10 @@ def _serialize_chat_model(row, *, runtime_status=None, down_ids=None, probe_resu
     max_image_bytes = row.max_image_bytes
     if max_image_bytes is not None:
         max_image_bytes = min(int(max_image_bytes), settings.MAX_ATTACHMENT_SIZE)
+    # A model can answer text while its image input is down; offer it as text-only.
+    vision_down = row.model_id in (runtime_status or {}).get('vision_unavailable', ())
     capabilities = build_capabilities_contract(
-        supports_vision=bool(row.supports_vision),
+        supports_vision=bool(row.supports_vision) and not vision_down,
         image_mime_types=row.supported_image_mimes if isinstance(row.supported_image_mimes, list) else (),
         max_images=max_images,
         max_image_bytes=max_image_bytes,
@@ -670,6 +672,7 @@ def _vendor_from_id(model_id):
         'moonshotai': 'Moonshot AI',
         'deepseek-ai': 'DeepSeek AI',
         'openai': 'OpenAI',
+        'qwen': 'Alibaba Qwen',
         'z-ai': 'Z.ai',
         'poolside': 'Poolside',
         'stepfun-ai': 'StepFun AI',
