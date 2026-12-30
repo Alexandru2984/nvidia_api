@@ -7,7 +7,7 @@ Django==6.1.4
 django-cors-headers==4.9.0
 django-ratelimit==4.1.0
 djangorestframework==3.18.3
-gunicorn==26.2.0
+gunicorn==27.0.1
 idna==3.21
 lxml==6.2.1
 packaging==26.4
