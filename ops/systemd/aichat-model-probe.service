@@ -5,7 +5,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-TimeoutStartSec=6min
+TimeoutStartSec=10min
 User=aichat-model-probe
 Group=aichat
 WorkingDirectory=/opt/aichat-backend-current
