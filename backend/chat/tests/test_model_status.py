@@ -572,10 +572,13 @@ class TestProbeCommand:
             return next(m for m in models if m['id'] == vision_model)
 
         def upload():
-            image = SimpleUploadedFile('a.png', b'\x89PNG\r\n\x1a\n', content_type='image/png')
-            return auth_client.post(
-                '/api/attachments/upload/', {'file': image, 'model_id': vision_model},
+            header = bytes.fromhex(
+                '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489'
             )
+            return auth_client.post('/api/attachments/upload/', {
+                'file': SimpleUploadedFile('a.png', header, content_type='image/png'),
+                'model_id': vision_model,
+            }, format='multipart')
 
         m_post.side_effect = fake_post
         call_command('probe_models')
@@ -592,6 +595,7 @@ class TestProbeCommand:
         call_command('probe_models')
         assert get_status()['vision_unavailable'] == [down_model]
         assert listed()['vision'] is True
+        assert upload().status_code == 201
 
     @mock.patch('chat.management.commands.probe_models.requests.post')
     def test_dry_run_writes_nothing(self, m_post, status_file):
